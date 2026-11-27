@@ -1,5 +1,6 @@
 import json
 import pathlib
+import re
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -123,19 +124,71 @@ async def test_media_handler_ignores_reaction_update(monkeypatch):
     transcribe.assert_not_awaited()
 
 
-def test_sanitize_links_keeps_only_known_messages():
+def _recap_messages():
+    msgs = [
+        message(10, "Обиделся, что никто не посмотрел мой кружок"),
+        message(11, "Сколько замков ставить на входную дверь? Сигнализация нужна?"),
+        message(12, "Влад сейчас в Индии, пропитался чикенмасалой"),
+    ]
+    msgs[0].user_name = "Стас"
+    return msgs
+
+
+def _recap(raw, prefix="https://t.me/c/123/", msgs=None):
+    msgs = msgs or _recap_messages()
+    return recap._fit_recap_html(recap._normalize_recap_links(raw, prefix, msgs), prefix)
+
+
+def test_recap_markers_become_links_and_text_is_escaped():
+    result = _recap("Стас <обиделся> из-за [кружка](10) & ушёл.")
+    assert result == 'Стас &lt;обиделся&gt; из-за <a href="https://t.me/c/123/10">кружка</a> &amp; ушёл.'
+
+
+def test_recap_accepts_html_anchors_and_url_targets():
     prefix = "https://t.me/c/123/"
-    html = (
-        f'<a href="{prefix}10">известное</a> '
-        f'<a href="{prefix}999">выдуманное</a> '
-        '<a href="https://example.com/10">чужое</a>'
+    raw = (
+        f'Он <a href="{prefix}10">обиделся на кружок</a>, '
+        f"потом [про замки](https://t.me/c/123/11) и [Индию](id=12)."
     )
+    result = _recap(raw)
+    assert f'<a href="{prefix}10">обиделся на кружок</a>' in result
+    assert f'<a href="{prefix}11">про замки</a>' in result
+    assert f'<a href="{prefix}12">Индию</a>' in result
 
-    result = recap._sanitize_links_in_html(html, prefix, {10})
 
-    assert f'<a href="{prefix}10">известное</a>' in result
-    assert "выдуманное" in result and f'href="{prefix}999"' not in result
-    assert "чужое" in result and "example.com" not in result
+def test_recap_wrong_id_is_repointed_by_phrase_or_dropped():
+    result = _recap("Обсудили [замки на дверь](999) и [погоду](998).")
+    assert '<a href="https://t.me/c/123/11">замки на дверь</a>' in result
+    assert "погоду" in result and "998" not in result
+
+
+def test_recap_every_paragraph_gets_a_link():
+    raw = (
+        "Стас сначала обиделся, что никто не посмотрел его кружок.\n\n"
+        "Потом обсуждали, сколько замков нужно на входную дверь и нужна ли сигнализация.\n\n"
+        "Открытых вопросов нет."
+    )
+    result = _recap(raw)
+    paragraphs = result.split("\n\n")
+    assert 'href="https://t.me/c/123/10"' in paragraphs[0]
+    assert 'href="https://t.me/c/123/11"' in paragraphs[1]
+    # The link wraps a short topic phrase, never the author's name.
+    assert '">Стас' not in paragraphs[0]
+    assert re.search(r'<a href="https://t\.me/c/123/11">[^<]*замков нужно на входную дверь</a>', paragraphs[1])
+    # Nothing to point at: the closing remark stays plain.
+    assert paragraphs[2] == "Открытых вопросов нет."
+
+
+def test_recap_without_prefix_has_no_links():
+    result = _recap("Он [обиделся](10).\n\nОбсуждали замки на входную дверь.", prefix=None)
+    assert "<a" not in result
+    assert result == "Он обиделся.\n\nОбсуждали замки на входную дверь."
+
+
+def test_recap_too_long_drops_whole_paragraphs():
+    raw = "Про [кружок](10).\n\n" + "очень длинно " * 400
+    result = _recap(raw)
+    assert result == 'Про <a href="https://t.me/c/123/10">кружок</a>.'
 
 
 def test_build_conversation_marks_forwards_and_replies():
@@ -914,13 +967,14 @@ def _window_for(chat_id, start, end, **kw):
     return [{"message_id": 20, "media_source_message_id": None, "user_name": "Пётр", "text": "Второе обсуждение"}]
 
 
-def _answer_by_window(messages, query):
-    if messages[0]["message_id"] == 9:
-        return "Билеты у Ивана."
-    return "Во втором обсуждении тоже про билеты [id=20]."
+# The LLM forgot the [id=N] marker in the first answer.
+_BOTH_ANSWERS = json.dumps([
+    {"n": 1, "answer": "Билеты у Ивана."},
+    {"n": 2, "answer": "Во втором обсуждении тоже про билеты [id=20]."},
+])
 
 
-async def _run_search(monkeypatch, user_id=42, answer=_answer_by_window, judge="[1, 2]"):
+async def _run_search(monkeypatch, user_id=42, judge=_BOTH_ANSWERS):
     chat_id = -100999
     recap_search._SESSIONS.clear()
     monkeypatch.setattr(recap_db, "is_enabled", lambda: True)
@@ -930,15 +984,18 @@ async def _run_search(monkeypatch, user_id=42, answer=_answer_by_window, judge="
     )
     monkeypatch.setattr(recap_search, "find_discussions", AsyncMock(return_value=_two_candidates()))
     monkeypatch.setattr(recap_db, "get_context_window", AsyncMock(side_effect=_window_for))
-    monkeypatch.setattr(recap_search, "_generate_answer_sync", answer)
-    if isinstance(judge, Exception):
-        def failing_judge(query, snippets, limit):
+    judge_calls = []
+
+    def fake_judge(query, blocks, limit):
+        judge_calls.append((query, blocks, limit))
+        if isinstance(judge, Exception):
             raise judge
-        monkeypatch.setattr(recap_search, "_judge_sync", failing_judge)
-    else:
-        monkeypatch.setattr(recap_search, "_judge_sync", lambda query, snippets, limit: judge)
+        return judge
+
+    monkeypatch.setattr(recap_search, "_judge_sync", fake_judge)
 
     processing_msg = _FakeMessage()
+    processing_msg.judge_calls = judge_calls
     update = MagicMock()
     update.effective_message.text = "/search билеты"
     update.effective_message.reply_text = AsyncMock(return_value=processing_msg)
@@ -972,13 +1029,25 @@ async def test_search_edits_status_message_into_result_with_buttons(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_search_drops_pages_whose_answer_is_no(monkeypatch):
-    def answer(messages, query):
-        if messages[0]["message_id"] == 9:
-            return "НЕТ"
-        return "В этой переписке нет информации о билетах [id=20]."
+async def test_search_uses_one_llm_call_for_all_candidates(monkeypatch):
+    processing_msg = await _run_search(monkeypatch)
 
-    processing_msg = await _run_search(monkeypatch, answer=answer)
+    (call,) = processing_msg.judge_calls
+    query, blocks, limit = call
+    assert query == "билеты" and limit == recap_search.MAX_SHOWN
+    assert blocks == [
+        "12.03.2025\n[id=9] Оля: Где билеты?\n[id=10] Иван: Билеты у меня",
+        "13.03.2025\n[id=20] Пётр: Второе обсуждение",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_search_drops_pages_whose_answer_is_no(monkeypatch):
+    judge = json.dumps([
+        {"n": 1, "answer": "НЕТ"},
+        {"n": 2, "answer": "В этой переписке нет информации о билетах [id=20]."},
+    ])
+    processing_msg = await _run_search(monkeypatch, judge=judge)
 
     text = processing_msg.edit_text.await_args.args[0]
     assert text.startswith("Не нашёл, где обсуждали «билеты»")
@@ -988,18 +1057,19 @@ async def test_search_drops_pages_whose_answer_is_no(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_search_keeps_only_what_the_judge_accepts_in_its_order(monkeypatch):
-    processing_msg = await _run_search(monkeypatch, judge="[2]")
+    judge = json.dumps([{"n": 2, "answer": "Про билеты говорили во втором [id=20]."}])
+    processing_msg = await _run_search(monkeypatch, judge=judge)
 
     call = processing_msg.edit_text.await_args
     assert "Результат 1/1" in call.args[0]
     assert "Второе обсуждение" in call.args[0]
+    assert '<a href="https://t.me/c/999/20">#20</a>' in call.args[0]
     assert _buttons(call.kwargs["reply_markup"]) == ["ok"]
 
 
 @pytest.mark.asyncio
 async def test_search_judge_rejecting_everything_means_not_found(monkeypatch):
-    answer = MagicMock(side_effect=AssertionError("no answer for rejected pages"))
-    processing_msg = await _run_search(monkeypatch, judge="[]", answer=answer)
+    processing_msg = await _run_search(monkeypatch, judge="[]")
 
     assert processing_msg.edit_text.await_args.args[0].startswith("Не нашёл")
     assert not recap_search._SESSIONS
@@ -1009,7 +1079,9 @@ async def test_search_judge_rejecting_everything_means_not_found(monkeypatch):
 async def test_search_judge_failure_keeps_search_order(monkeypatch):
     processing_msg = await _run_search(monkeypatch, judge=RuntimeError("LLM down"))
 
-    assert "Результат 1/2" in processing_msg.edit_text.await_args.args[0]
+    text = processing_msg.edit_text.await_args.args[0]
+    assert "Результат 1/2" in text
+    assert "Билеты у меня" in text  # the excerpt alone is shown
 
 
 def _callback(session, action, user_id, chat_id=-100999):
@@ -1112,26 +1184,110 @@ def test_is_no_answer(answer, expected):
 @pytest.mark.parametrize(
     "raw, expected",
     [
-        ("[2, 1]", [1, 0]),
-        ("```json\n[3, 3, 9, 0, 1]\n```", [2, 0]),
-        ("Подходят: [2]", [1]),
+        ('[{"n": 2, "answer": "Да [id=5]"}, {"n": 1, "answer": "Нет"}]', [(1, "Да [id=5]"), (0, "Нет")]),
+        ('```json\n[{"n": 3}, {"n": 3, "answer": "x"}, {"n": 9}, {"n": "1", "answer": " a "}]\n```', [(2, ""), (0, "a")]),
+        ("[2, 1]", [(1, ""), (0, "")]),
+        ('Вот: [{"n": 2, "answer": "ok"}]', [(1, "ok")]),
+        ('{"results": [{"n": 1, "answer": "ok"}]}', [(0, "ok")]),
         ("[]", []),
         ("не знаю", None),
         ('{"a": 1}', None),
     ],
 )
-def test_parse_judge_response(raw, expected):
-    assert recap_search.parse_judge_response(raw, 3) == expected
+def test_parse_judge_answers(raw, expected):
+    assert recap_search.parse_judge_answers(raw, 3) == expected
 
 
-def test_build_judge_snippet_is_compact():
-    window = [
-        {"user_name": "Иван", "text": "первое\n\nсообщение"},
-        {"user_name": "Пётр", "text": "x" * 500},
-        {"user_name": "Оля", "text": "третье"},
+def _long_window(n=40):
+    return [
+        {"message_id": i, "media_source_message_id": None, "user_name": f"U{i}", "text": f"сообщение {i}"}
+        for i in range(n)
     ]
-    snippet = recap_search.build_judge_snippet(window, max_chars=235)
-    assert snippet.split("\n") == ["Иван: первое сообщение", "Пётр: " + "x" * 200]
+
+
+def test_select_focus_centres_on_key_messages_and_what_follows():
+    window = _long_window()
+    focus = recap_search.select_focus(window, key_ids=[20, 5], max_chars=200)
+    ids = [m["message_id"] for m in focus]
+    assert ids == sorted(ids)
+    assert {20, 21, 22, 19, 5, 6, 7, 4} <= set(ids)
+    assert 0 not in ids and 39 not in ids
+    assert sum(len(recap_search._focus_line(m)) + 1 for m in focus) <= 200
+
+
+def test_select_focus_without_keys_starts_at_window_start():
+    focus = recap_search.select_focus(_long_window(), key_ids=[999], max_chars=60)
+    assert [m["message_id"] for m in focus] == [0, 1]
+
+
+def test_focus_block_marks_gaps_and_trims_long_texts():
+    window = _long_window(10)
+    window[3]["text"] = "x" * 500
+    block = recap_search.build_focus_block([window[2], window[3], window[7]], window)
+    lines = block.split("\n")
+    assert lines[0] == "[id=2] U2: сообщение 2"
+    assert lines[1].startswith("[id=3] U3: xxx") and lines[1].endswith("…")
+    assert len(lines[1]) < 250
+    assert lines[2:] == ["…", "[id=7] U7: сообщение 7"]
+
+
+def test_fuse_candidates_rewards_agreement_and_adds_semantic_only():
+    t0 = datetime(2025, 3, 12, 10, 0, tzinfo=timezone.utc)
+    a = recap_search.Candidate(start=t0, end=t0 + timedelta(minutes=10))
+    b = recap_search.Candidate(start=t0 + timedelta(days=1), end=t0 + timedelta(days=1))
+    chunks = [
+        # Agrees with b → b overtakes a.
+        {"start_date": b.start, "end_date": b.end, "distance": 0.3},
+        # Far away semantically → ignored.
+        {"start_date": t0 + timedelta(days=5), "end_date": t0 + timedelta(days=5), "distance": 0.9},
+        # New discussion only the vector index knows about.
+        {"start_date": t0 + timedelta(days=9), "end_date": t0 + timedelta(days=9), "distance": 0.4,
+         "important_message_ids": [77], "message_ids": [76, 77]},
+    ]
+    fused = recap_search.fuse_candidates([a, b], chunks)
+    assert fused[:2] == [b, a]
+    assert len(fused) == 3
+    assert fused[2].source == "vector" and fused[2].key_ids == [77]
+
+
+def test_build_concept_queries_maps_variants_to_concepts():
+    frags, concept_of = recap_search.build_concept_queries(
+        [["Билеты", "авиабилеты", "tickets"], ["где"], ["Тбилиси", "Грузия"]]
+    )
+    assert frags == ["билеты:*", "авиабилеты:*", "tickets:*", "тбилиси:*", "грузия:*"]
+    # The stopword-only concept vanished; numbering has no gap.
+    assert concept_of == [0, 0, 0, 1, 1]
+
+
+def test_build_term_queries_folds_yo():
+    assert recap_search.build_term_queries(["Ёлка", "кот"]) == ["елка:*", "кот"]
+
+
+def test_cluster_hits_coverage_counts_concepts_not_synonyms():
+    # Concept 0 = {билеты, авиабилеты}, concept 1 = {Тбилиси}.
+    concept_of = [0, 0, 1]
+    synonyms_only = [_hit(1, 0, "Иван", "билеты авиабилеты", rank=0.5, terms=(0, 1))]
+    whole_question = [_hit(2, 300, "Пётр", "билеты в Тбилиси", rank=0.3, terms=(0, 2))]
+    clusters = recap_search.cluster_hits(
+        synonyms_only + whole_question, n_terms=2, concept_of=concept_of
+    )
+    assert clusters[0].hits[0]["message_id"] == 2
+
+
+def test_cluster_hits_never_spans_more_than_max_span():
+    hits = [_hit(i, i * 20, "Иван", "билеты") for i in range(20)]  # every 20 min
+    clusters = recap_search.cluster_hits(hits, n_terms=1)
+    assert len(clusters) > 1
+    for c in clusters:
+        assert c.end - c.start <= timedelta(hours=3)
+
+
+def test_parse_search_filters_concepts():
+    f = recap_search.parse_search_filters(json.dumps({
+        "query": "билеты",
+        "concepts": [["билеты", "tickets", ""], "Тбилиси", [], 5],
+    }))
+    assert f["concepts"] == [["билеты", "tickets"], ["Тбилиси"], ["5"]]
 
 
 # Telegram Desktop exports pre-supergroup history with negative message ids.
@@ -1599,13 +1755,18 @@ def _db_row(message_id, user_id, text, date, user_name=None):
 async def test_e2e_migration_adds_fts_to_existing_prod_schema(pg):
     import psycopg
 
-    # The schema as deployed before message-level FTS, with data in it.
-    legacy_schema = recap_db._SCHEMA_SQL.split("-- Message-level full-text search")[0]
+    # The schema as deployed with the first message-level FTS (column "tsv",
+    # no ё folding), with data in it.
+    legacy_schema = recap_db._SCHEMA_SQL.split("-- Message-level full-text search")[0] + """
+    ALTER TABLE messages ADD COLUMN IF NOT EXISTS tsv tsvector
+        GENERATED ALWAYS AS (to_tsvector('russian'::regconfig, coalesce(text, ''))) STORED;
+    CREATE INDEX IF NOT EXISTS messages_tsv ON messages USING GIN (tsv);
+    """
     with psycopg.connect(pg, autocommit=True) as conn:
         conn.execute(legacy_schema)
         conn.execute(
             "INSERT INTO messages (chat_id, message_id, user_id, user_name, text, date) "
-            "VALUES (%s, 1, 44, 'Иван', 'Поездка в Грузию была отличная', NOW())",
+            "VALUES (%s, 1, 44, 'Иван', 'Поездка в Грузию была отличная, Ёлку там тоже видели', NOW())",
             (GROUP_ID,),
         )
 
@@ -1615,18 +1776,24 @@ async def test_e2e_migration_adds_fts_to_existing_prod_schema(pg):
     await recap_db.init_pool()
 
     with psycopg.connect(pg, autocommit=True) as conn:
-        assert conn.execute(
-            "SELECT indexname FROM pg_indexes WHERE indexname = 'messages_tsv'"
-        ).fetchone()
-        (tsv,) = conn.execute("SELECT tsv::text FROM messages WHERE message_id = 1").fetchone()
-    assert "поездк" in tsv  # existing row backfilled, stemmed and lower-cased
+        indexes = {r[0] for r in conn.execute(
+            "SELECT indexname FROM pg_indexes WHERE tablename = 'messages'"
+        ).fetchall()}
+        columns = {r[0] for r in conn.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'messages'"
+        ).fetchall()}
+        (fts,) = conn.execute("SELECT fts::text FROM messages WHERE message_id = 1").fetchone()
+    assert "messages_fts" in indexes and "messages_tsv" not in indexes
+    assert "fts" in columns and "tsv" not in columns
+    assert "поездк" in fts  # existing row backfilled, stemmed and lower-cased
+    assert "ё" not in fts
 
-    fragments = recap_search.build_term_queries(["поездку", "Грузии"])
+    fragments = recap_search.build_term_queries(["поездку", "Грузии", "елка"])
     hits = await recap_db.search_messages(
         GROUP_ID, recap_search.build_or_tsquery(fragments), fragments
     )
     assert [h["message_id"] for h in hits] == [1]
-    assert sorted(hits[0]["matched_terms"]) == [0, 1]
+    assert sorted(hits[0]["matched_terms"]) == [0, 1, 2]
 
 
 E2E_LEGACY_ID = -999000001  # pre-supergroup message from a Telegram Desktop export
@@ -1675,23 +1842,28 @@ def _search_llm(system, user):
             return json.dumps({"query": "бассейн", "keywords": ["бассейн"]})
         return json.dumps({
             "query": "где покупали билеты в Тбилиси",
-            "keywords": ["билеты", "Тбилиси"],
+            "concepts": [["билеты", "tickets"], ["Тбилиси", "Tbilisi"]],
         })
     if "проверяешь результаты" in system:
-        # Accept every fragment that talks about tickets; reject the rest.
-        blocks = user.split("### ")[1:]
-        return json.dumps([
-            int(block.split("\n", 1)[0]) for block in blocks if "билет" in block.lower()
-        ])
-    if "[id=200]" in user:
-        return "Билеты брали на сайте авиакомпании [id=200], вышло 200 евро."
-    if "[id=700]" in user:
-        return (
-            "Обратно ехали поездом до Еревана [id=700], билеты продают "
-            f"на вокзале [id={E2E_LEGACY_ID}]."
-        )
-    # The lone question: nothing answers it.
-    return "В этой переписке нет ответа, где брали билеты."
+        # One call: accept every fragment that talks about tickets (with an
+        # answer), reject the rest.
+        results = []
+        for block in user.split("### ")[1:]:
+            if "билет" not in block.lower():
+                continue
+            if "[id=200]" in block:
+                answer = "Билеты брали на сайте авиакомпании [id=200], вышло 200 евро."
+            elif "[id=700]" in block:
+                answer = (
+                    "Обратно ехали поездом до Еревана [id=700], билеты продают "
+                    f"на вокзале [id={E2E_LEGACY_ID}]."
+                )
+            else:
+                # The lone question: nothing answers it.
+                answer = "В этой переписке нет ответа, где брали билеты."
+            results.append({"n": int(block.split(" ", 1)[0]), "answer": answer})
+        return json.dumps(results, ensure_ascii=False)
+    raise AssertionError(f"unexpected LLM call: {system[:60]}")
 
 
 def _keyboard_actions(markup):
@@ -1729,7 +1901,9 @@ async def test_e2e_search_finds_discussions_and_pages_both_ways(pg, tg, monkeypa
     # accepted by the judge but its answer is "no answer" → not shown either.
     judge_prompt = next(u for s, u in llm.prompts if "проверяешь результаты" in s)
     assert "футбол" in judge_prompt
-    assert any("[id=300]" in u for _, u in llm.prompts)
+    assert "[id=300]" in judge_prompt
+    # Whole search = 2 LLM calls: query normalisation + one judge/answer call.
+    assert len(llm.prompts) == 2
 
     # Somebody else cannot page through the author's search.
     edits_before = len(fake.sent("editMessageText"))

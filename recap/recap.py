@@ -7,10 +7,9 @@ starting from a specific message (/recap as reply).
 Now:
 - Recap is a lively 1–2 paragraph story (not bullet chapters)
 - Links are embedded inline inside the story (HTML <a href="...">)
-- Model is allowed to generate full links, BUT we validate them:
-  - href must start with our computed LINK_PREFIX
-  - message_id must exist in the provided messages set
-  - otherwise link is stripped to plain text
+- The model only marks phrases as [фраза](message_id); the app builds the URLs:
+  - an unknown id is re-pointed to the message the phrase is about
+  - every paragraph (topic) without a link gets one deterministically
 - Forwarded messages are explicitly marked in model input (FORWARDED from ...)
 - Persistent semantic search via PostgreSQL/pgvector (optional)
 
@@ -578,46 +577,193 @@ def _chat_text(
   )
 
 
-def _sanitize_links_in_html(text: str, link_prefix: Optional[str], allowed_message_ids: set[int]) -> str:
-  """
-  Validate <a href="...">..</a>:
-    - href must start with link_prefix
-    - last path segment must be int and present in allowed_message_ids
-  If invalid -> replace the whole <a ...>inner</a> with inner (no link).
-  """
-  if not text:
-    return ""
+# ---- Recap links ----------------------------------------------------------
+#
+# The model never writes URLs: it marks a phrase as [фраза](id) and the
+# application builds the link. Every id is validated; a wrong id is resolved
+# to the message the phrase is actually about, and a paragraph (topic) the
+# model left without a link gets one deterministically — so every topic of a
+# recap carries a link, no matter how the model behaved this time.
 
-  if not link_prefix:
-    # no stable permalinks -> strip all anchors
-    return re.sub(r"<a\s+[^>]*>(.*?)</a>", r"\1", text, flags=re.IGNORECASE | re.DOTALL)
+# [фраза](123), also tolerating (id=123), (#123) and full t.me URLs.
+_LINK_MARKER_RE = re.compile(r"\[([^\[\]\n]{1,200}?)\]\(\s*([^()\s]{0,200}?)\s*\)")
+_ANCHOR_RE = re.compile(
+    r"""<a\s[^>]*?href\s*=\s*["']([^"']*)["'][^>]*>(.*?)</a>""",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
+_STRAY_ID_RE = re.compile(r"\s*\[id=-?\d+\](?!\()")
+_PARAGRAPH_SPLIT_RE = re.compile(r"\n\s*\n")
+_RECAP_WORD_RE = re.compile(r"[^\W\d_]{3,}")
+# Words that carry no topic (compared by their 5-letter prefix, see _stem).
+_RECAP_STOPWORDS = frozenset(
+    w[:5] for w in """
+    это эта эти этот того тому тем чем что чтобы как так также тоже там тут вот
+    все всё всех был была были было быть будет его она они оно него неё них нее
+    для или уже ещё еще про потом когда если есть нет только очень который
+    которая которые может даже свой своя свои себя себе над под при без после
+    через кто где куда зачем почему сказал сказала говорит написал написала
+    просто сейчас тогда теперь ведь вообще также всего можно нужно надо чата
+    """.split()
+)
+MAX_RECAP_LINK_SPAN_WORDS = 6
+MIN_FALLBACK_LINK_OVERLAP = 2
 
-  # Match anchors with href="..."
-  anchor_re = re.compile(
-      r'<a\s+[^>]*href\s*=\s*"([^"]+)"[^>]*>(.*?)</a>',
-      flags=re.IGNORECASE | re.DOTALL,
+
+def _stem(word: str) -> str:
+  """Crude, dependency-free Russian stemming: lower-case, ё→е, 5-letter prefix."""
+  return word.lower().replace("ё", "е")[:5]
+
+
+def _stems(text: str) -> set:
+  return {s for s in (_stem(w) for w in _RECAP_WORD_RE.findall(text or "")) if s not in _RECAP_STOPWORDS}
+
+
+def _target_to_message_id(target: str) -> Optional[int]:
+  """'123', 'id=123', '#123' or 'https://t.me/c/1/123' → 123."""
+  m = re.search(r"(-?\d+)/?$", (target or "").strip())
+  return int(m.group(1)) if m else None
+
+
+def _best_message_for(text: str, messages: List[ChatMessage], ignored: set) -> Tuple[Optional[int], int]:
+  """The message sharing the most topic words with *text*: (message_id, overlap)."""
+  wanted = _stems(text) - ignored
+  best_id, best_score = None, 0
+  if not wanted:
+    return None, 0
+  for m in messages:
+    score = len(wanted & _stems(m.text))
+    if score > best_score:
+      best_id, best_score = m.message_id, score
+  return best_id, best_score
+
+
+def _name_stems(messages: List[ChatMessage]) -> set:
+  """Author names: the model must not link them, and they are no topic signal."""
+  stems = set()
+  for m in messages:
+    stems |= _stems(m.user_name or "")
+  return stems
+
+
+def _link_span(paragraph: str, msg_stems: set) -> Optional[Tuple[int, int]]:
+  """
+  The short phrase (≤ MAX_RECAP_LINK_SPAN_WORDS words, inside one clause) of
+  *paragraph* that shares the most words with a message: (start, end) offsets.
+  """
+  best = None  # (matched, -length, start, end)
+  for clause in re.finditer(r"[^.,;:!?()«»\"—–\n]+", paragraph):
+    words = list(re.finditer(r"\S+", clause.group(0)))
+    hits = [i for i, w in enumerate(words) if _stems(w.group(0)) & msg_stems]
+    for i in hits:
+      for j in hits:
+        if j < i or j - i >= MAX_RECAP_LINK_SPAN_WORDS:
+          continue
+        last = j
+        # A lone matched word becomes a phrase with the following word.
+        if i == j and j + 1 < len(words):
+          last = j + 1
+        matched = sum(1 for k in hits if i <= k <= j)
+        key = (matched, -(last - i), clause.start() + words[i].start(), clause.start() + words[last].end())
+        if best is None or key[:2] > best[:2]:
+          best = key
+  if not best:
+    return None
+  return best[2], best[3]
+
+
+def _add_missing_paragraph_link(paragraph: str, messages: List[ChatMessage], ignored: set) -> str:
+  """Link the best-matching phrase of a paragraph that has no link yet."""
+  mid, score = _best_message_for(paragraph, messages, ignored)
+  if mid is None or score < MIN_FALLBACK_LINK_OVERLAP:
+    return paragraph
+  msg = next(m for m in messages if m.message_id == mid)
+  span = _link_span(paragraph, _stems(msg.text) - ignored)
+  if not span:
+    return paragraph
+  start, end = span
+  phrase = paragraph[start:end].strip(" -")
+  if not phrase:
+    return paragraph
+  start = paragraph.index(phrase, start)
+  end = start + len(phrase)
+  return f"{paragraph[:start]}[{phrase}]({mid}){paragraph[end:]}"
+
+
+def _normalize_recap_links(raw: str, link_prefix: Optional[str], messages: List[ChatMessage]) -> str:
+  """
+  Turn the model output into plain text with validated [фраза](id) markers.
+
+  - <a href="…/123">…</a> written despite the instructions becomes a marker;
+    other tags are dropped and entities decoded (the text is escaped later).
+  - A marker whose id is not one of *messages* is pointed at the message the
+    phrase is about; if none matches, only the phrase is kept.
+  - Without a link prefix (no permalinks in this chat) markers become text.
+  - Every paragraph left without a link gets one (see _add_missing_paragraph_link).
+  """
+  text = (raw or "").strip()
+  text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
+  text = re.sub(r"\n?```$", "", text).strip()
+  text = _ANCHOR_RE.sub(
+      lambda m: f"[{_TAG_RE.sub('', m.group(2)).strip()}]({m.group(1).strip()})", text
   )
+  text = html.unescape(_TAG_RE.sub("", text))
+  text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)  # stray markdown bold
+  text = _STRAY_ID_RE.sub("", text)
 
-  def repl(m: re.Match) -> str:
-    href = (m.group(1) or "").strip()
-    inner = m.group(2) or ""
-    if not href.startswith(link_prefix):
-      return inner
+  allowed = {m.message_id for m in messages}
+  ignored = _name_stems(messages)
 
-    last = href.rstrip("/").split("/")[-1]
-    try:
-      mid = int(last)
-    except Exception:
-      return inner
+  def resolve(m: re.Match) -> str:
+    phrase = m.group(1).strip()
+    if not link_prefix or not phrase:
+      return phrase
+    mid = _target_to_message_id(m.group(2))
+    if mid not in allowed:
+      mid, _ = _best_message_for(phrase, messages, ignored)
+    return f"[{phrase}]({mid})" if mid is not None else phrase
 
-    if mid not in allowed_message_ids:
-      return inner
+  text = _LINK_MARKER_RE.sub(resolve, text)
+  if not link_prefix:
+    return text
 
-    # keep as-is (but escape href to be safe)
-    safe_href = html.escape(href, quote=True)
-    return f'<a href="{safe_href}">{inner}</a>'
+  paragraphs = _PARAGRAPH_SPLIT_RE.split(text)
+  paragraphs = [
+      p if _LINK_MARKER_RE.search(p) else _add_missing_paragraph_link(p, messages, ignored)
+      for p in paragraphs
+  ]
+  return "\n\n".join(paragraphs)
 
-  return anchor_re.sub(repl, text)
+
+def _render_recap_html(text: str, link_prefix: Optional[str]) -> str:
+  """Escape the text and turn the (already validated) markers into links."""
+  out: List[str] = []
+  pos = 0
+  for m in _LINK_MARKER_RE.finditer(text):
+    out.append(html.escape(text[pos:m.start()], quote=False))
+    phrase = html.escape(m.group(1), quote=False)
+    mid = _target_to_message_id(m.group(2))
+    if link_prefix and mid is not None:
+      out.append(f'<a href="{html.escape(link_prefix, quote=True)}{mid}">{phrase}</a>')
+    else:
+      out.append(phrase)
+    pos = m.end()
+  out.append(html.escape(text[pos:], quote=False))
+  return "".join(out)
+
+
+def _fit_recap_html(text: str, link_prefix: Optional[str], limit: int = 3900) -> str:
+  """Render, dropping whole trailing paragraphs so no link/tag is ever cut."""
+  paragraphs = _PARAGRAPH_SPLIT_RE.split(text)
+  while paragraphs:
+    rendered = _render_recap_html("\n\n".join(paragraphs), link_prefix)
+    if len(rendered) <= limit:
+      return rendered
+    if len(paragraphs) == 1:
+      break
+    paragraphs.pop()
+  plain = _LINK_MARKER_RE.sub(lambda m: m.group(1), text)
+  return html.escape(_safe_trim(plain, limit), quote=False)
 
 
 async def _summarize_conversation_narrative(
@@ -629,24 +775,24 @@ async def _summarize_conversation_narrative(
     return "За выбранный период новых сообщений не найдено."
 
   conv_text = _build_conversation_text(messages)
-  allowed_ids = {m.message_id for m in messages}
 
   system = (
     "Ты Telegram-бот, который делает живой рекап чата по-русски, просто и без воды. "
-    "Верни ТОЛЬКО HTML-текст для Telegram (без markdown, без заголовков). "
+    "Верни ТОЛЬКО текст рекапа: без HTML-тегов, без markdown-разметки и без заголовков "
+    "(единственная разметка — ссылки вида [фраза](id), если они разрешены). "
     "Важно: если в чате обсуждали что-то потенциально незаконное/опасное — перескажи без инструкций и деталей, "
     "только общими словами."
   )
 
   if link_prefix:
     link_rules = (
-      f"У тебя есть префикс ссылки на сообщения: {link_prefix}\n"
-      "Когда в рассказе упоминаешь важный момент/тему — вставляй ссылку прямо в тексте так:\n"
-      f'<a href="{link_prefix}123">короткая фраза</a>\n'
-      "Где 123 — это message id из строк вида [id=...].\n"
-      f'Например, Стас рассказал как <a href="{link_prefix}123">запилил новую фичу с нейронками</a> на своём проекте. \n'
-      "Не делай списков/пунктов. Вставь 4–8 ссылок максимум, естественно по ходу рассказа, и ставь ссылки на семантические фразы, не на имена авторов.\n"
-      "Ссылки должны быть именно на сообщения этого чата.\n"
+      "Когда в рассказе упоминаешь важный момент/тему — вставляй ссылку на сообщение прямо в тексте так:\n"
+      "[короткая фраза](123)\n"
+      "Где 123 — это message id из строк вида [id=...]. Адрес ссылки не пиши — только число.\n"
+      "Например: Стас рассказал, как [запилил новую фичу с нейронками](123) на своём проекте.\n"
+      "Не делай списков/пунктов. В КАЖДОМ абзаце (у каждой новой темы) должна быть хотя бы одна ссылка; "
+      "всего 4–8 ссылок, естественно по ходу рассказа. Ставь ссылки на смысловые фразы из 2–6 слов, не на имена авторов.\n"
+      "id бери только из сообщений ниже — на то сообщение, где об этом говорили.\n"
     )
   else:
     link_rules = (
@@ -678,16 +824,12 @@ async def _summarize_conversation_narrative(
         system,
         user_prompt,
         0.4,
-        700,
+        1200,
     )
-    text = (resp.choices[0].message.content or "").strip()
-    text = _safe_trim(text, 4000)
-
-    # Validate/strip unsafe or hallucinated links
-    text = _sanitize_links_in_html(text, link_prefix, allowed_ids)
-    text = _safe_trim(text, 3800)
-
-    return text or "Не удалось сделать осмысленный рекап."
+    raw = (resp.choices[0].message.content or "").strip()
+    # Links are built and validated by the app; every topic gets one.
+    text = _normalize_recap_links(raw, link_prefix, messages)
+    return _fit_recap_html(text, link_prefix) or "Не удалось сделать осмысленный рекап."
   except Exception as e:
     logger.exception("OpenAI error: %s", e)
     return "Не получилось обратиться к LLM и сделать рекап."

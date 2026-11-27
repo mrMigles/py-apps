@@ -42,6 +42,7 @@ INDEX_INTERVAL = int(os.getenv("RECAP_INDEX_INTERVAL_SECONDS", "120"))
 # the JSON, fail parsing and stall the pipeline on the same batch forever).
 INDEX_BATCH = int(os.getenv("RECAP_INDEX_BATCH", "60"))
 LLM_TIMEOUT = float(os.getenv("RECAP_LLM_TIMEOUT_SECONDS", "120"))
+EMBED_TEXT_CHARS = 2000
 
 _client = None
 
@@ -166,7 +167,7 @@ _CHUNK_USER_TMPL = """\
 Для каждого блока верни JSON-объект:
 {{
   "message_ids": [список целых чисел id ИЗ ПРЕДОСТАВЛЕННЫХ СООБЩЕНИЙ],
-  "summary": "краткое описание по-русски, 2–3 предложения",
+  "summary": "о чём говорили и к чему пришли, по-русски, 1–2 предложения",
   "keywords": ["ключевое слово", ...],
   "important_message_ids": [подмножество message_ids с ключевыми сообщениями],
   "is_complete": true
@@ -175,7 +176,8 @@ _CHUNK_USER_TMPL = """\
 Правила:
 - Используй ТОЛЬКО id из этого набора: {valid_ids_preview}
 - Каждое сообщение — ровно в одном блоке, ни одно не пропускай
-- "summary" — одно короткое предложение; "keywords" — не более 5 слов
+- "summary" — 1–2 коротких предложения с конкретикой (что, где, сколько, чем закончилось)
+- "keywords" — до 8 слов: предметы обсуждения, названия, их синонимы и англ. написания
 - "is_complete": false ТОЛЬКО для последнего блока, если обсуждение явно не завершено
 - Верни ТОЛЬКО компактный JSON-массив в ОДНУ строку, без переносов строк, отступов и лишнего текста
 
@@ -303,8 +305,10 @@ async def _index_chat(chat_id: int) -> int:
             (r.get("text") or "").strip() for r in chunk_rows
         ).strip()[:8000]
 
+        # The summary and keywords carry the topic; a little raw text adds
+        # the exact wording without drowning the meaning in chit-chat.
         embed_text = (
-            chunk["summary"] + " " + " ".join(chunk["keywords"]) + " " + text_for_search
+            chunk["summary"] + " " + " ".join(chunk["keywords"]) + " " + text_for_search[:EMBED_TEXT_CHARS]
         ).strip()
         # Embedding failures must NOT stall indexing: store the chunk without an
         # embedding — it stays lexically searchable and won't be retried forever.

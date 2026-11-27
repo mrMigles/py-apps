@@ -11,7 +11,7 @@ Provides:
 - run_writer(q)     — background task that drains the write queue
 - upsert_message()  — idempotent message INSERT … ON CONFLICT
 - get/insert/set helpers for the indexing pipeline
-- search_messages()  — message-level full-text search (messages.tsv)
+- search_messages()  — message-level full-text search (messages.fts)
 - get_context_window() — discussion around a set of hits
 - vector_search_chunks() — semantic fallback over indexed chunks
 - count_* helpers   — for /init_status
@@ -187,9 +187,15 @@ ALTER TABLE chunks ADD COLUMN IF NOT EXISTS
 
 -- Message-level full-text search. A generated column is backfilled by
 -- PostgreSQL itself for already stored rows, so no reindex is needed.
-ALTER TABLE messages ADD COLUMN IF NOT EXISTS tsv tsvector
-    GENERATED ALWAYS AS (to_tsvector('russian'::regconfig, coalesce(text, ''))) STORED;
-CREATE INDEX IF NOT EXISTS messages_tsv ON messages USING GIN (tsv);
+-- ё is folded into е (people write both); the query side does the same.
+-- The first version (column "tsv", no folding) is replaced.
+DROP INDEX IF EXISTS messages_tsv;
+ALTER TABLE messages DROP COLUMN IF EXISTS tsv;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS fts tsvector
+    GENERATED ALWAYS AS (
+        to_tsvector('russian'::regconfig, translate(lower(coalesce(text, '')), 'ё', 'е'))
+    ) STORED;
+CREATE INDEX IF NOT EXISTS messages_fts ON messages USING GIN (fts);
 """
 
 
@@ -466,7 +472,7 @@ async def search_messages(
 
     conditions = [
         "chat_id = %(chat_id)s",
-        "tsv @@ q",
+        "fts @@ q",
         "NOT is_bot",
         "user_id IS DISTINCT FROM %(bot_id)s",
         _NOT_COMMAND_SQL,
@@ -488,11 +494,11 @@ async def search_messages(
     sql = f"""
     SELECT message_id, date, user_id, user_name, text, reply_to_message_id,
            media_source_message_id,
-           ts_rank_cd(tsv, q) AS rank,
+           ts_rank_cd(fts, q) AS rank,
            ARRAY(
                SELECT (t.i - 1)::int
                FROM   unnest(%(terms)s::text[]) WITH ORDINALITY AS t(term, i)
-               WHERE  tsv @@ to_tsquery('russian', t.term)
+               WHERE  fts @@ to_tsquery('russian', t.term)
            ) AS matched_terms
     FROM   messages, to_tsquery('russian', %(q)s) AS q
     WHERE  {" AND ".join(conditions)}
@@ -511,9 +517,9 @@ async def get_context_window(
     chat_id: int,
     start_date: datetime,
     end_date: datetime,
-    before: int = 3,
+    before: int = 5,
     after: int = 15,
-    cap: int = 40,
+    cap: int = 150,
     before_span: timedelta = timedelta(hours=1),
     after_span: timedelta = timedelta(hours=2),
     exclude_user_id: Optional[int] = None,
@@ -521,7 +527,8 @@ async def get_context_window(
     """
     Load the discussion around [start_date, end_date]: a few messages before
     the first hit and more after the last one (answers follow questions),
-    ordered chronologically and capped at *cap* messages. Neighbours are only
+    ordered chronologically and capped at *cap* messages (the caller cuts the
+    part worth sending to the LLM, see recap_search.select_focus). Neighbours are only
     taken within *before_span* / *after_span*, so an unrelated conversation
     hours later never leaks into the window. Bot messages and search/command
     texts are skipped, as in search_messages().

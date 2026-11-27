@@ -5,22 +5,24 @@
 
 Flow:
   1. Guard: persistence and per-chat search must be enabled.
-  2. LLM normalises the natural-language query to JSON filters
-     (query, keywords, date_from, date_to, participants, exact_terms).
-  3. Full-text search over individual messages (messages.tsv): keywords are
-     sanitised into prefix terms and OR-ed together, so a message does not
-     have to contain every word of the question. Search commands and bot
-     messages are excluded — they only echo the question back.
-  4. Hits are clustered into discussions (hits close in time). A discussion
-     with several authors and good keyword coverage outranks a lone question
-     that merely mentions the same words.
-  5. Semantic fallback: nearest indexed chunks by embedding fill the list up
-     when full-text search finds few discussions.
-  6. Relevance gate: one LLM call judges all candidate discussions at once,
-     drops those that only share a word with the query (or only ask the
-     question) and reranks the rest. For each kept discussion the LLM writes
-     a short grounded answer with [id=N] markers; an answer of «НЕТ» drops
-     the page as well — a "nothing here" answer is never shown.
+  2. LLM normalises the natural-language query to JSON filters: concepts
+     (parts of the question, each with spelling variants/synonyms),
+     date_from, date_to, participants, exact_terms.
+  3. Full-text search over individual messages (messages.fts, ё folded to е):
+     every variant becomes a prefix term, all OR-ed together, so a message
+     does not have to contain every word of the question. Search commands
+     and bot messages are excluded — they only echo the question back.
+  4. Hits are clustered into discussions (hits close in time, ≤ 3 h long).
+     A discussion covering more concepts, with several authors, outranks a
+     lone question or a long chat that merely shares one word.
+  5. Hybrid: nearest indexed chunks by embedding are fused with the
+     full-text discussions by reciprocal rank (agreement boosts a
+     discussion; a semantic-only match becomes a candidate).
+  6. Each candidate's focus (key messages and what follows) goes to ONE LLM
+     call that drops the irrelevant ones, reranks the rest and writes a short
+     grounded answer with [id=N] markers for each; an answer that says
+     «нет ответа» drops the page — a "nothing here" page is never shown.
+     A whole search costs two LLM calls and one embedding.
   7. Pages are rendered up front; the result carries inline buttons
      «Назад», «OK» (removes the buttons) and «Ещё», which edit the same
      message. Only the user who started the search may press them.
@@ -147,6 +149,19 @@ def parse_search_filters(json_str: str) -> dict:
     if isinstance(keywords, list):
         result["keywords"] = [str(k)[:100] for k in keywords if k][:10]
 
+    # Concepts: each is a list of interchangeable spellings/synonyms of one
+    # part of the question. A plain string is a one-variant concept.
+    concepts = data.get("concepts")
+    if isinstance(concepts, list):
+        parsed: List[List[str]] = []
+        for c in concepts:
+            variants = c if isinstance(c, list) else [c]
+            variants = [str(v)[:100] for v in variants if isinstance(v, (str, int)) and str(v).strip()]
+            if variants:
+                parsed.append(variants[:8])
+        if parsed:
+            result["concepts"] = parsed[:5]
+
     return result
 
 
@@ -184,28 +199,59 @@ def extract_keywords(query: str, limit: int = 8) -> List[str]:
     return words[:limit]
 
 
+def normalize_text(text: str) -> str:
+    """Lower-case and ё→е — the same normalisation as the messages.fts column."""
+    return str(text or "").lower().replace("ё", "е")
+
+
+def _term_fragment(term: str) -> Optional[str]:
+    tokens = [
+        t for t in re.findall(r"[^\W_]+", normalize_text(term))
+        if len(t) >= 2 and t not in _STOPWORDS
+    ]
+    if not tokens:
+        return None
+    # 4+ letters → prefix of the stem ("поездку" → 'поездк':*, every form);
+    # shorter tokens stay exact, otherwise "кот" would match "котлета".
+    return " & ".join(f"{t}:*" if len(t) >= 4 else t for t in tokens)
+
+
 def build_term_queries(terms: List[str], limit: int = 10) -> List[str]:
     """
     Turn keywords/phrases into safe to_tsquery() fragments.
 
     Each term is reduced to plain word tokens (letters/digits only, so no
-    tsquery operator or quote can ever reach PostgreSQL). Words of 3+ chars
-    become prefix terms ("поездку" → "поездку:*", stemmed by PostgreSQL to
-    'поездк':* and matching every form); a multi-word phrase becomes an AND
-    group. Duplicates and stopword-only terms are dropped.
+    tsquery operator or quote can ever reach PostgreSQL), lower-cased with
+    ё→е. Words of 4+ chars become prefix terms; a multi-word phrase becomes
+    an AND group. Duplicates and stopword-only terms are dropped.
     """
     fragments: List[str] = []
     for term in terms:
-        tokens = [
-            t for t in re.findall(r"[^\W_]+", str(term).lower())
-            if len(t) >= 2 and t not in _STOPWORDS
-        ]
-        if not tokens:
-            continue
-        frag = " & ".join(f"{t}:*" if len(t) >= 3 else t for t in tokens)
-        if frag not in fragments:
+        frag = _term_fragment(term)
+        if frag and frag not in fragments:
             fragments.append(frag)
     return fragments[:limit]
+
+
+def build_concept_queries(
+    concepts: List[List[str]], limit: int = 16
+) -> tuple:
+    """
+    Fragments for every variant of every concept, plus ``concept_of`` — the
+    concept index of each fragment. A discussion covers a concept when it
+    matches ANY of its variants, so synonyms never dilute the coverage.
+    """
+    fragments: List[str] = []
+    concept_of: List[int] = []
+    for ci, variants in enumerate(concepts):
+        for v in variants:
+            frag = _term_fragment(v)
+            if frag and frag not in fragments and len(fragments) < limit:
+                fragments.append(frag)
+                concept_of.append(ci)
+    # Renumber so that concepts which produced no fragment leave no gap.
+    remap = {c: i for i, c in enumerate(dict.fromkeys(concept_of))}
+    return fragments, [remap[c] for c in concept_of]
 
 
 def build_or_tsquery(fragments: List[str]) -> str:
@@ -243,6 +289,8 @@ class Candidate:
     hits: List[dict] = field(default_factory=list)
     authors: List[str] = field(default_factory=list)
     source: str = "fts"  # "fts" | "vector"
+    # Key messages of a semantic (chunk) candidate, which has no hits.
+    focus_ids: List[int] = field(default_factory=list)
 
     @property
     def hit_ids(self) -> List[int]:
@@ -253,50 +301,77 @@ class Candidate:
         )
         return [_canonical_id(h) for h in ordered]
 
+    @property
+    def key_ids(self) -> List[int]:
+        """Messages the discussion is centred on: hits, else the chunk's key ids."""
+        return self.hit_ids or list(self.focus_ids)
+
 
 QUESTION_PENALTY = 0.3
+
+
+TOP_HITS_FOR_SCORE = 5
 
 
 def cluster_hits(
     hits: List[dict],
     n_terms: int,
-    gap: timedelta = timedelta(minutes=45),
+    gap: timedelta = timedelta(minutes=30),
     participants: Optional[List[str]] = None,
+    concept_of: Optional[List[int]] = None,
+    max_span: timedelta = timedelta(hours=3),
 ) -> List[Candidate]:
     """
     Group full-text hits into discussions and rank them.
 
-    Hits closer than *gap* to the previous hit belong to the same discussion.
-    Score = Σ rank (question-like hits count ×0.3)
-            × keyword coverage (distinct matched terms / n_terms)
+    Hits closer than *gap* to the previous hit belong to the same discussion;
+    a discussion never spans more than *max_span* (in a busy chat a common
+    word would otherwise glue a whole day into one "discussion").
+    With *concept_of* (fragment index → concept index) *n_terms* is the number
+    of concepts and coverage is counted per concept.
+    Score = Σ rank of the best TOP_HITS_FOR_SCORE hits
+              (question-like hits count ×0.3)
+            × coverage² (distinct matched concepts / n_terms)
             × (1 + 0.5 per extra author)
             × 0.3 if every hit is a question
             × 1.5 if a requested participant took part.
-    So a real discussion outranks a lone "а кто знает про X?" message.
+    So a real discussion of the whole question outranks a lone
+    "а кто знает про X?" and a long chat that only shares one word.
     """
     if not hits:
         return []
     ordered = sorted(hits, key=lambda h: (h["date"], h["message_id"]))
     groups: List[List[dict]] = [[ordered[0]]]
     for h in ordered[1:]:
-        if h["date"] - groups[-1][-1]["date"] > gap:
+        if (
+            h["date"] - groups[-1][-1]["date"] > gap
+            or h["date"] - groups[-1][0]["date"] > max_span
+        ):
             groups.append([h])
         else:
             groups[-1].append(h)
+
+    def concepts_of(h: dict) -> set:
+        terms = h.get("matched_terms") or []
+        if concept_of is None:
+            return set(terms)
+        return {concept_of[t] for t in terms if 0 <= t < len(concept_of)}
 
     wanted = [p.lower() for p in (participants or []) if p]
     candidates: List[Candidate] = []
     for group in groups:
         questions = [looks_like_question(h.get("text")) for h in group]
-        rank_sum = sum(
-            (h.get("rank") or 0.0) * (QUESTION_PENALTY if q else 1.0)
-            for h, q in zip(group, questions)
+        weighted = sorted(
+            ((h.get("rank") or 0.0) * (QUESTION_PENALTY if q else 1.0)
+             for h, q in zip(group, questions)),
+            reverse=True,
         )
+        rank_sum = sum(weighted[:TOP_HITS_FOR_SCORE])
         matched = set()
         for h in group:
-            matched.update(h.get("matched_terms") or [])
+            matched.update(concepts_of(h))
         coverage = len(matched) / n_terms if n_terms else 1.0
-        coverage = max(coverage, 1.0 / max(n_terms, 1))
+        coverage = max(coverage, 1.0 / max(n_terms, 1)) ** 2
 
         authors: List[str] = []
         for h in group:
@@ -492,40 +567,107 @@ def is_no_answer(answer: str) -> bool:
     return any(hint in first_sentence for hint in _NO_ANSWER_HINTS)
 
 
-def build_judge_snippet(window: List[dict], max_chars: int = 1200) -> str:
-    """Compact text of one candidate discussion for the relevance judge."""
-    lines: List[str] = []
+# Expansion order around each key message: answers follow questions, so the
+# focus grows forward faster than backward.
+_FOCUS_OFFSETS = (0, 1, 2, -1, 3, 4, -2, 5, 6, -3, 7, 8, -4, 9, 10, -5, 11, 12)
+FOCUS_KEYS = 6           # key messages a focus is built around
+FOCUS_MAX_CHARS = 1500   # per discussion in the LLM prompt
+FOCUS_LINE_CHARS = 220
+
+
+def _focus_line(m: dict, max_len: int = FOCUS_LINE_CHARS) -> str:
+    text = " ".join((m.get("text") or "").split())
+    if len(text) > max_len:
+        text = text[: max_len - 1] + "…"
+    return f"[id={_canonical_id(m)}] {m.get('user_name') or '?'}: {text}"
+
+
+def select_focus(
+    window: List[dict],
+    key_ids: List[int],
+    max_chars: int = FOCUS_MAX_CHARS,
+) -> List[dict]:
+    """
+    The part of a discussion window worth showing to the LLM: the key
+    messages (best hits) and their neighbourhoods — mostly what follows,
+    where the answers are — within *max_chars*. Chronological order.
+
+    A whole window is often 100+ messages of which a handful matter; sending
+    only the focus keeps the prompt small without losing the answer.
+    """
+    if not window:
+        return []
+    pos = {_canonical_id(m): i for i, m in enumerate(window)}
+    centers = [pos[k] for k in key_ids if k in pos][:FOCUS_KEYS] or [0]
+    chosen: set = set()
     size = 0
-    for m in window:
-        text = " ".join((m.get("text") or "").split())[:200]
-        line = f"{m.get('user_name') or '?'}: {text}"
-        if size + len(line) > max_chars and lines:
-            break
-        lines.append(line)
-        size += len(line) + 1
+    for offset in _FOCUS_OFFSETS:
+        for c in centers:
+            i = c + offset
+            if i < 0 or i >= len(window) or i in chosen:
+                continue
+            cost = len(_focus_line(window[i])) + 1
+            if size + cost > max_chars and chosen:
+                continue
+            chosen.add(i)
+            size += cost
+    return [window[i] for i in sorted(chosen)]
+
+
+def build_focus_block(focus: List[dict], window: List[dict]) -> str:
+    """Lines of the focus; «…» marks skipped messages between them."""
+    pos = {id(m): i for i, m in enumerate(window)}
+    lines: List[str] = []
+    prev = None
+    for m in focus:
+        i = pos.get(id(m))
+        if prev is not None and i is not None and i > prev + 1:
+            lines.append("…")
+        lines.append(_focus_line(m))
+        prev = i
     return "\n".join(lines)
 
 
-def parse_judge_response(raw: str, n: int) -> Optional[List[int]]:
-    """
-    Parse the judge's JSON array of 1-based candidate numbers into 0-based
-    indexes (deduplicated, in the judge's order). None when unparseable.
-    """
+def _strip_fences(raw: str) -> str:
     text = re.sub(r"^```[a-z]*\n?", "", (raw or "").strip())
-    text = re.sub(r"\n?```$", "", text.rstrip()).strip()
+    return re.sub(r"\n?```$", "", text.rstrip()).strip()
+
+
+def parse_judge_answers(raw: str, n: int) -> Optional[List[tuple]]:
+    """
+    Parse the judge's JSON array into [(0-based index, answer), …] in the
+    judge's order, deduplicated. Items may be {"n": 2, "answer": "…"} or a
+    bare number (accepted, no answer). None when unparseable.
+    """
+    text = _strip_fences(raw)
     try:
         data = json.loads(text)
     except json.JSONDecodeError:
-        match = re.search(r"\[[\d,\s]*\]", text)
+        match = re.search(r"\[.*\]", text, flags=re.DOTALL)
         if not match:
             return None
-        data = json.loads(match.group(0))
+        try:
+            data = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            return None
+    if isinstance(data, dict):
+        data = data.get("results", data.get("items"))
     if not isinstance(data, list):
         return None
-    result: List[int] = []
+    result: List[tuple] = []
+    seen: set = set()
     for item in data:
-        if isinstance(item, int) and 1 <= item <= n and item - 1 not in result:
-            result.append(item - 1)
+        answer = ""
+        if isinstance(item, dict):
+            num = item.get("n", item.get("id"))
+            answer = str(item.get("answer") or "").strip()
+        else:
+            num = item
+        if isinstance(num, str) and num.strip().isdigit():
+            num = int(num)
+        if isinstance(num, int) and not isinstance(num, bool) and 1 <= num <= n and num not in seen:
+            seen.add(num)
+            result.append((num - 1, answer))
     return result
 
 
@@ -541,12 +683,20 @@ _NORMALISE_SYSTEM = (
 _NORMALISE_USER = """Нормализуй запрос и извлеки фильтры. Верни JSON:
 {{
   "query": "нормализованный запрос по-русски (обязательно)",
-  "keywords": ["3–8 значимых слов или коротких фраз по теме, включая синонимы и другие написания (рус./англ.); БЕЗ вопросительных и служебных слов вроде «когда», «где», «кто», «обсуждали», «говорили»"],
+  "concepts": [["вариант", "вариант", ...], ...],
   "date_from": "YYYY-MM-DD или null",
   "date_to":   "YYYY-MM-DD или null",
   "participants": ["имена АВТОРОВ, если запрос про то, что кто-то писал или рассказывал; такие имена НЕ клади в keywords"] или null,
   "exact_terms": ["точная фраза"] или null
 }}
+
+concepts — 1–4 смысловые части запроса, без которых ответ будет не про то. \
+Для каждой части — 1–6 вариантов, как это могли написать в чате: само слово, \
+синонимы, разговорные и сленговые формы, англ. написание или транслит. \
+Пример: «где брали билеты в Тбилиси» → [["билеты", "авиабилеты", "tickets"], \
+["Тбилиси", "Грузия", "Tbilisi"]]. НЕ клади в concepts вопросительные и \
+служебные слова («когда», «где», «кто», «обсуждали», «говорили»), имена \
+авторов и даты.
 
 Сегодня: {today}
 Запрос пользователя: {query}"""
@@ -573,90 +723,48 @@ def _embed_sync(text: str) -> List[float]:
     return resp.data[0].embedding
 
 
+# One call both judges every candidate and answers from the relevant ones:
+# the old "judge, then one answer call per page" flow sent every discussion to
+# the LLM twice and cost several times more tokens.
 _JUDGE_SYSTEM = (
-    "Ты проверяешь результаты поиска по истории Telegram-чата. "
-    "Верни ТОЛЬКО JSON-массив целых чисел без markdown и пояснений."
+    "Ты проверяешь результаты поиска по истории Telegram-чата и отвечаешь на "
+    "вопрос по найденной переписке. "
+    "Верни ТОЛЬКО JSON-массив без markdown и пояснений."
 )
 
 _JUDGE_USER = """\
-Запрос: {query}
+Вопрос: {query}
 
-Ниже найденные поиском фрагменты переписки. Подходит только фрагмент, где \
-тему запроса ОБСУЖДАЮТ по существу или дают ответ. Не подходит фрагмент, где \
-тему упомянули вскользь, только задали вопрос без ответа, или речь о другом \
-(совпало лишь похожее слово).
+Ниже найденные поиском фрагменты переписки (### номер · дата). Строки: \
+[id=N] Автор: текст; «…» — пропущенные сообщения.
+Подходит только фрагмент, где тему вопроса ОБСУЖДАЮТ по существу или дают \
+ответ. Не подходит фрагмент, где тему упомянули вскользь, только задали \
+вопрос без ответа, или речь о другом (совпало лишь похожее слово).
 
-Верни JSON-массив номеров подходящих фрагментов, самые полезные первыми, \
-не больше {limit}. Если не подходит ни один — верни [].
+Верни JSON-массив подходящих фрагментов, самые полезные первыми, не больше {limit}:
+[{{"n": номер фрагмента, "answer": "ответ"}}]
+answer — по-русски, 1–3 коротких предложения прямо по сути вопроса, только \
+по сообщениям этого фрагмента; после каждого факта маркер [id=N] (N — id \
+одного сообщения этого фрагмента, не перечисляй id списком). Опирайся на \
+сообщения, где тему обсуждали или дали ответ, а не где вопрос только задали. \
+Не упоминай «фрагмент» и сам поиск, не выдумывай, без HTML и ссылок.
+Если не подходит ни один — верни [].
 
 {blocks}"""
 
 
-def _judge_sync(query_text: str, snippets: List[str], limit: int) -> str:
-    blocks = "\n\n".join(
-        f"### {i}\n{snippet}" for i, snippet in enumerate(snippets, start=1)
-    )
+def _judge_sync(query_text: str, blocks: List[str], limit: int) -> str:
+    joined = "\n\n".join(f"### {i} · {block}" for i, block in enumerate(blocks, start=1))
     resp = _get_client().chat.completions.create(
         model=RECAP_MODEL,
         messages=[
             {"role": "system", "content": _JUDGE_SYSTEM},
             {"role": "user", "content": _JUDGE_USER.format(
-                query=query_text, limit=limit, blocks=blocks,
+                query=query_text, limit=limit, blocks=joined,
             )},
         ],
         temperature=0.0,
-        max_tokens=100,
-    )
-    return (resp.choices[0].message.content or "").strip()
-
-
-_ANSWER_SYSTEM = (
-    "Ты отвечаешь на вопросы по истории Telegram-чата по найденной переписке. "
-    "Ответ — по-русски, 1–3 коротких предложения, прямо по сути вопроса. "
-    "Не упоминай «фрагмент», «предоставленные сообщения» и сам поиск. "
-    "Опирайся на сообщения, где тему ОБСУЖДАЛИ или ДАЛИ ОТВЕТ, а не на "
-    "сообщения, где вопрос только задали. "
-    "Ссылайся на источники, вставляя маркер [id=N] сразу после соответствующего "
-    "факта, где N — id одного сообщения. НЕ перечисляй id списком. "
-    f"Если в переписке нет ответа на вопрос или тему обсуждали не по существу, "
-    f"верни ровно одно слово {NO_ANSWER} и ничего больше. "
-    "Не выдумывай — используй только предоставленные сообщения. "
-    "Не генерируй HTML, SQL, Telegram-ссылки или код — только текст с маркерами [id=N]."
-)
-
-_ANSWER_USER = """\
-Вопрос: {query}
-
-Сообщения чата (хронологически):
-{messages}"""
-
-
-def _generate_answer_sync(
-    messages: List[dict],
-    query_text: str,
-) -> str:
-    lines: List[str] = []
-    for m in messages:
-        # Use the canonical citation ID (original media message when applicable)
-        mid = m.get("media_source_message_id") or m.get("message_id")
-        user = m.get("user_name", "?")
-        text = (m.get("text") or "")[:300]
-        lines.append(f"[id={mid}] {user}: {text}")
-
-    resp = _get_client().chat.completions.create(
-        model=RECAP_MODEL,
-        messages=[
-            {"role": "system", "content": _ANSWER_SYSTEM},
-            {
-                "role": "user",
-                "content": _ANSWER_USER.format(
-                    query=query_text,
-                    messages="\n".join(lines),
-                ),
-            },
-        ],
-        temperature=0.3,
-        max_tokens=700,
+        max_tokens=250 * limit + 100,
     )
     return (resp.choices[0].message.content or "").strip()
 
@@ -742,9 +850,62 @@ def extract_search_query(text: str) -> Optional[str]:
 # Retrieval and rendering
 # ---------------------------------------------------------------------------
 
-MAX_RESULTS = 10  # candidates checked by the relevance judge
+MAX_RESULTS = 8   # candidates checked by the relevance judge (one LLM call)
 MAX_SHOWN = 5     # pages the user can flip through
 MAX_ANSWER_CHARS = 1800
+MAX_FTS_CANDIDATES = 20
+MAX_VECTOR_CHUNKS = 10
+# Cosine distance above which a chunk is not "semantically close" at all.
+MAX_VECTOR_DISTANCE = 0.75
+# Reciprocal rank fusion: score = Σ weight / (RRF_K + rank).
+RRF_K = 10
+VECTOR_WEIGHT = 0.7
+
+
+def _query_concepts(filters: dict, query_text: str) -> List[List[str]]:
+    """Concepts from the normalised query, else keywords, else the raw words."""
+    concepts = [list(c) for c in (filters.get("concepts") or [])]
+    if not concepts:
+        concepts = [[k] for k in (filters.get("keywords") or [])]
+    concepts += [[t] for t in (filters.get("exact_terms") or [])]
+    if not any(_term_fragment(v) for c in concepts for v in c):
+        words = extract_keywords(filters.get("query") or query_text) or extract_keywords(query_text)
+        concepts = [[w] for w in words]
+    return concepts
+
+
+def fuse_candidates(
+    fts: List[Candidate],
+    chunks: List[dict],
+) -> List[Candidate]:
+    """
+    Merge full-text discussions and semantic chunks by reciprocal rank fusion.
+
+    A chunk overlapping a full-text discussion boosts it (both retrievers
+    agree); a chunk overlapping none becomes a candidate of its own. Chunks
+    farther than MAX_VECTOR_DISTANCE are ignored.
+    """
+    scores = {id(c): 1.0 / (RRF_K + rank) for rank, c in enumerate(fts)}
+    merged = list(fts)
+    for rank, ch in enumerate(chunks):
+        start, end = ch.get("start_date"), ch.get("end_date")
+        if not start or not end:
+            continue
+        distance = ch.get("distance")
+        if distance is not None and distance > MAX_VECTOR_DISTANCE:
+            continue
+        bonus = VECTOR_WEIGHT / (RRF_K + rank)
+        overlapping = [c for c in merged if start <= c.end and end >= c.start]
+        if overlapping:
+            for c in overlapping:
+                scores[id(c)] += bonus
+            continue
+        focus = list(ch.get("important_message_ids") or []) or list(ch.get("message_ids") or [])
+        cand = Candidate(start=start, end=end, source="vector", focus_ids=focus)
+        merged.append(cand)
+        scores[id(cand)] = bonus
+    merged.sort(key=lambda c: scores[id(c)], reverse=True)
+    return merged
 
 
 async def find_discussions(
@@ -754,21 +915,18 @@ async def find_discussions(
     bot_id: Optional[int] = None,
 ) -> List[Candidate]:
     """
-    Full-text search over messages → discussion clusters, topped up with
-    semantic chunk matches that do not overlap an already found discussion.
+    Hybrid retrieval: full-text search over messages → discussion clusters,
+    plus semantic search over indexed chunks, fused by rank. Returns at most
+    MAX_RESULTS candidates, best first.
     """
     norm_query = filters.get("query") or query_text
-    terms = list(filters.get("keywords") or []) + list(filters.get("exact_terms") or [])
-    fragments = build_term_queries(terms)
-    if not fragments:
-        fragments = build_term_queries(
-            extract_keywords(norm_query) or extract_keywords(query_text)
-        )
+    concepts = _query_concepts(filters, query_text)
+    fragments, concept_of = build_concept_queries(concepts)
 
     date_from: Optional[datetime] = filters.get("date_from")
     date_to: Optional[datetime] = filters.get("date_to")
 
-    candidates: List[Candidate] = []
+    fts: List[Candidate] = []
     if fragments:
         hits = await recap_db.search_messages(
             chat_id=chat_id,
@@ -778,31 +936,24 @@ async def find_discussions(
             date_to=date_to,
             exclude_user_id=bot_id,
         )
-        candidates = cluster_hits(
-            hits, len(fragments), participants=filters.get("participants"),
-        )[:MAX_RESULTS]
+        fts = cluster_hits(
+            hits,
+            len(set(concept_of)),
+            participants=filters.get("participants"),
+            concept_of=concept_of,
+        )[:MAX_FTS_CANDIDATES]
 
-    if len(candidates) < MAX_RESULTS:
-        try:
-            embedding = await asyncio.to_thread(_embed_sync, norm_query)
-            chunks = await recap_db.vector_search_chunks(
-                chat_id, embedding, date_from=date_from, date_to=date_to,
-                limit=MAX_RESULTS,
-            )
-        except Exception as exc:
-            logger.warning("Semantic fallback failed (%s); full-text results only", exc)
-            chunks = []
-        for ch in chunks:
-            start, end = ch.get("start_date"), ch.get("end_date")
-            if not start or not end:
-                continue
-            if any(start <= c.end and end >= c.start for c in candidates):
-                continue
-            candidates.append(Candidate(start=start, end=end, source="vector"))
-            if len(candidates) >= MAX_RESULTS:
-                break
+    try:
+        embedding = await asyncio.to_thread(_embed_sync, norm_query)
+        chunks = await recap_db.vector_search_chunks(
+            chat_id, embedding, date_from=date_from, date_to=date_to,
+            limit=MAX_VECTOR_CHUNKS,
+        )
+    except Exception as exc:
+        logger.warning("Semantic search failed (%s); full-text results only", exc)
+        chunks = []
 
-    return candidates
+    return fuse_candidates(fts, chunks)[:MAX_RESULTS]
 
 
 @dataclass
@@ -813,34 +964,28 @@ class SearchResult:
     body: str
 
 
-async def render_result(
+def render_result(
     candidate: Candidate,
     window: List[dict],
-    query_text: str,
+    raw_answer: str,
     link_prefix: Optional[str],
 ) -> Optional[SearchResult]:
     """
-    Build the page for one discussion, or None when the LLM says it does not
-    answer the question — such a page is never shown.
+    Build the page for one discussion, or None when the answer says it does
+    not answer the question — such a page is never shown.
     """
+    if is_no_answer(raw_answer):
+        return None
     valid_ids = {_canonical_id(m) for m in window}
-    hit_ids = [mid for mid in candidate.hit_ids if mid in valid_ids]
+    hit_ids = [mid for mid in candidate.key_ids if mid in valid_ids]
     if not hit_ids:
-        # Semantic candidates have no hits: prefer the window's non-questions.
+        # No hits inside the window: prefer the window's non-questions.
         hit_ids = [
             _canonical_id(m) for m in sorted(
                 window, key=lambda m: looks_like_question(m.get("text"))
             )
         ]
 
-    try:
-        raw_answer = await asyncio.to_thread(_generate_answer_sync, window, query_text)
-    except Exception as exc:
-        # The judge already accepted this discussion: show the excerpt alone.
-        logger.warning("Answer generation failed (%s); showing excerpt only", exc)
-        raw_answer = ""
-    if is_no_answer(raw_answer):
-        return None
     raw_answer = (raw_answer or "")[:MAX_ANSWER_CHARS]
     if raw_answer:
         raw_answer = ensure_citation(raw_answer, hit_ids)
@@ -885,12 +1030,12 @@ async def build_results(
 ) -> List[SearchResult]:
     """
     Turn raw candidates into the pages the user will see:
-      1. load each discussion window;
-      2. one LLM call judges all of them at once — drops the ones that only
-         share a word with the query (or only ask the question) and reranks
-         the rest, keeping at most MAX_SHOWN;
-      3. answers for the kept ones are generated in parallel, and a page
-         whose answer is «НЕТ» is dropped too.
+      1. load each discussion window and cut its focus (key messages and
+         what follows them);
+      2. ONE LLM call judges all candidates — drops the ones that only share
+         a word with the query (or only ask the question), reranks the rest
+         (at most MAX_SHOWN) and writes a grounded answer for each;
+      3. a page whose answer says «нет ответа» is dropped too.
     Everything is rendered up front, so «Ещё»/«Назад» are instant and the
     «k/N» counter is exact.
     """
@@ -900,30 +1045,32 @@ async def build_results(
             chat_id, candidate.start, candidate.end, exclude_user_id=bot_id
         )
         if window:
-            loaded.append((candidate, window))
+            loaded.append((candidate, window, select_focus(window, candidate.key_ids)))
     if not loaded:
         return []
 
-    order: Optional[List[int]] = None
+    blocks = [
+        f"{c.start.strftime('%d.%m.%Y')}\n{build_focus_block(focus, window)}"
+        for c, window, focus in loaded
+    ]
+    picked: Optional[List[tuple]] = None
     try:
-        raw = await asyncio.to_thread(
-            _judge_sync,
-            query_text,
-            [build_judge_snippet(window) for _, window in loaded],
-            MAX_SHOWN,
-        )
-        order = parse_judge_response(raw, len(loaded))
+        raw = await asyncio.to_thread(_judge_sync, query_text, blocks, MAX_SHOWN)
+        picked = parse_judge_answers(raw, len(loaded))
     except Exception as exc:
         logger.warning("Relevance judge failed (%s); keeping search order", exc)
-    if order is None:
-        order = list(range(len(loaded)))
-    chosen = [loaded[i] for i in order[:MAX_SHOWN]]
+    if picked is None:
+        # Judge unavailable: show the best candidates as excerpts only.
+        picked = [(i, "") for i in range(len(loaded))]
 
-    rendered = await asyncio.gather(*(
-        render_result(candidate, window, query_text, link_prefix)
-        for candidate, window in chosen
-    ))
-    return [r for r in rendered if r is not None]
+    results: List[SearchResult] = []
+    for i, answer in picked[:MAX_SHOWN]:
+        candidate, _, focus = loaded[i]
+        # Only what the LLM actually saw can be cited or excerpted.
+        page = render_result(candidate, focus, answer, link_prefix)
+        if page is not None:
+            results.append(page)
+    return results
 
 
 # ---------------------------------------------------------------------------
