@@ -52,6 +52,7 @@ from telegram.ext import (
   filters,
 )
 
+import recap_assistant
 import recap_db
 import recap_index
 import recap_search
@@ -141,6 +142,14 @@ class ChatMessage:
   # In DB the row is stored under this id so links point at the media message.
   media_source_message_id: Optional[int] = field(default=None)
 
+  # Forum topic (None for the General topic and non-forum chats).
+  message_thread_id: Optional[int] = field(default=None)
+  # Author's own caption of an image; for image_description rows the text is
+  # "caption\ndescription", this keeps the user-written part distinguishable.
+  media_caption: Optional[str] = field(default=None)
+  # Sent by the personal AI assistant (never an authentic owner message).
+  ai_generated: bool = field(default=False)
+
 
 # ==========================
 # Helpers
@@ -173,6 +182,7 @@ def _cm_to_db_row(cm: "ChatMessage") -> dict:
       "forward_from_chat_username": cm.forward_from_chat_username,
       "forward_from_message_id": cm.forward_from_message_id,
       "media_source_message_id": cm.media_source_message_id,
+      "message_thread_id": cm.message_thread_id,
   }
 
 
@@ -305,8 +315,14 @@ async def _add_to_history(
     content_kind: str = "text",
     author_msg: Optional[Message] = None,
     media_source_message_id: Optional[int] = None,
+    media_caption: Optional[str] = None,
+    persist: bool = True,
+    ai_generated: bool = False,
 ) -> None:
-  """Store one message in global in-memory history (and enqueue to DB if enabled)."""
+  """
+  Store one message in global in-memory history (and enqueue to DB if enabled).
+  persist=False keeps it in memory only (assistant replies are never indexed).
+  """
   if not msg or not msg.chat:
     logger.info("Skip message without chat: %s", msg)
     return
@@ -358,6 +374,9 @@ async def _add_to_history(
       forward_from_chat_username=fwd_chat_username,
       forward_from_message_id=fwd_msg_id,
       media_source_message_id=media_source_message_id,
+      message_thread_id=msg.message_thread_id if getattr(msg, "is_topic_message", False) else None,
+      media_caption=media_caption,
+      ai_generated=ai_generated,
   )
 
   async with history_lock:
@@ -380,7 +399,7 @@ async def _add_to_history(
       )
 
   # Persistent history is opt-in per chat. In-memory recap remains available.
-  if recap_db.is_enabled() and await recap_db.is_search_enabled(chat_id):
+  if persist and recap_db.is_enabled() and await recap_db.is_search_enabled(chat_id):
     q = recap_db.get_write_queue()
     if q is not None:
       try:
@@ -877,7 +896,9 @@ async def _handle_image_group(msgs: List) -> None:
     return
 
   stored_text = f"{caption}\n{description}" if caption else description
-  await _add_to_history(anchor_msg, text_override=stored_text, content_kind="image_description")
+  await _add_to_history(
+      anchor_msg, text_override=stored_text, content_kind="image_description", media_caption=caption
+  )
 
 
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -926,13 +947,28 @@ def _is_reaction_update(update: Update) -> bool:
   )
 
 
+LOG_RAW_UPDATES = os.getenv("RECAP_LOG_RAW_UPDATES", "").strip().lower() in ("1", "true", "yes")
+
+
 async def debug_raw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-  """Log every update as dict to see what exactly we receive."""
-  try:
-    data = update.to_dict()
-  except Exception:
-    data = str(update)
-  logger.info("RAW UPDATE: %s", data)
+  """
+  Log incoming updates. Full payloads (with private message texts) only when
+  RECAP_LOG_RAW_UPDATES=true; otherwise just ids at DEBUG level.
+  """
+  if LOG_RAW_UPDATES:
+    try:
+      data = update.to_dict()
+    except Exception:
+      data = str(update)
+    logger.info("RAW UPDATE: %s", data)
+    return
+  msg = update.effective_message
+  logger.debug(
+      "Update id=%s chat_id=%s msg_id=%s",
+      update.update_id,
+      getattr(msg, "chat_id", None),
+      getattr(msg, "message_id", None),
+  )
 
 
 async def on_regular_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1113,6 +1149,9 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     "выключает командой /search_off. Затем доступны /search запрос, /s запрос, "
     "/п запрос или ? запрос. Под результатом: «OK» — убрать кнопки, "
     "«Ещё» — следующее найденное обсуждение (кнопки — только для автора поиска).\n\n"
+    "AI-ассистент владельца (если настроен): пишет с отдельного бота — отвечает на ответы на "
+    "свои сообщения и на теги выбранных владельцем участников. /assistant_consent — разрешить ему отвечать "
+    "вам и учитывать ваши сообщения, /assistant_revoke — отозвать согласие.\n\n"
     "Важно: для работы в группах у бота должен быть выключен privacy mode, "
     "и бот должен быть добавлен в группу после изменения настройки."
   )
@@ -1128,9 +1167,35 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 # ==========================
 
 
+async def _history_snapshot(chat_id: int) -> List[ChatMessage]:
+  """Copy of a chat's in-memory history (the lock is held only for the copy)."""
+  async with history_lock:
+    return list(chat_history.get(chat_id, []))
+
+
+async def _add_assistant_message(sent: Message) -> None:
+  """Assistant replies join the context (memory only, marked AI-generated)."""
+  await _add_to_history(sent, persist=False, ai_generated=True)
+
+
+ASSISTANT_HISTORY = recap_assistant.HistoryAccess(
+    snapshot=_history_snapshot,
+    add_assistant_message=_add_assistant_message,
+)
+
+
 async def _post_init(application) -> None:
   """Initialise PostgreSQL pool and start background tasks (if PG is configured)."""
   await recap_db.init_pool()
+  await _start_background_tasks(application)
+  await recap_assistant.startup(
+      application,
+      sender_request=application.bot_data.get("assistant_request"),
+      history=ASSISTANT_HISTORY,
+  )
+
+
+async def _start_background_tasks(application) -> None:
   if recap_db.is_enabled():
     q = recap_db.get_write_queue()
     if q is not None:
@@ -1147,6 +1212,11 @@ async def _post_init(application) -> None:
 
 async def _post_shutdown(application) -> None:
   """Stop background tasks and close the DB pool cleanly."""
+  try:
+    await recap_assistant.shutdown()
+  except Exception as exc:
+    logger.exception("Assistant shutdown error: %s", exc)
+
   indexer = application.bot_data.get("indexer_task")
   if indexer:
     indexer.cancel()
@@ -1174,7 +1244,7 @@ async def _post_shutdown(application) -> None:
 # ==========================
 
 
-def build_application(token: str, request=None, get_updates_request=None):
+def build_application(token: str, request=None, get_updates_request=None, assistant_request=None):
   """Create the Application with all handlers (custom requests are used by e2e tests)."""
   builder = (
       ApplicationBuilder()
@@ -1187,6 +1257,8 @@ def build_application(token: str, request=None, get_updates_request=None):
   if get_updates_request is not None:
     builder = builder.get_updates_request(get_updates_request)
   application = builder.build()
+  if assistant_request is not None:
+    application.bot_data["assistant_request"] = assistant_request
 
   application.add_handler(
       MessageHandler(filters.ALL, debug_raw),
@@ -1223,6 +1295,10 @@ def build_application(token: str, request=None, get_updates_request=None):
 
   # Store all non-command messages (we'll keep only those with text/caption inside handler)
   application.add_handler(MessageHandler(~filters.COMMAND, on_regular_message))
+
+  # Personal AI assistant: commands in group 0, trigger observer and file
+  # upload in their own groups (see recap_assistant.install).
+  recap_assistant.install(application, ASSISTANT_HISTORY)
 
   application.add_error_handler(error_handler)
   return application

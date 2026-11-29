@@ -956,6 +956,52 @@ async def find_discussions(
     return fuse_candidates(fts, chunks)[:MAX_RESULTS]
 
 
+async def load_candidate_focus(
+    chat_id: int,
+    candidate: Candidate,
+    bot_id: Optional[int] = None,
+    max_chars: int = FOCUS_MAX_CHARS,
+) -> Optional[tuple]:
+    """(window, focus) of one discussion candidate, or None when nothing is stored."""
+    window = await recap_db.get_context_window(
+        chat_id, candidate.start, candidate.end, exclude_user_id=bot_id
+    )
+    if not window:
+        return None
+    return window, select_focus(window, candidate.key_ids, max_chars)
+
+
+async def retrieve_evidence(
+    chat_id: int,
+    query_text: str,
+    limit: int = 5,
+    bot_id: Optional[int] = None,
+    max_chars: int = FOCUS_MAX_CHARS,
+) -> List[dict]:
+    """
+    Structured evidence for non-UI callers (the personal assistant): the same
+    hybrid retrieval as /search, restricted to *chat_id*, without the query
+    normalisation and judge LLM calls and without any Telegram output.
+    Returns [{"start", "end", "source", "messages": [raw message rows]}].
+    """
+    if not query_text.strip():
+        return []
+    candidates = await find_discussions(chat_id, {"query": query_text}, query_text, bot_id=bot_id)
+    evidence: List[dict] = []
+    for candidate in candidates[:limit]:
+        loaded = await load_candidate_focus(chat_id, candidate, bot_id, max_chars)
+        if loaded is None:
+            continue
+        _, focus = loaded
+        evidence.append({
+            "start": candidate.start,
+            "end": candidate.end,
+            "source": candidate.source,
+            "messages": focus,
+        })
+    return evidence
+
+
 @dataclass
 class SearchResult:
     """One page of search output (the header is added when it is shown)."""
@@ -1041,11 +1087,9 @@ async def build_results(
     """
     loaded: List[tuple] = []
     for candidate in candidates:
-        window = await recap_db.get_context_window(
-            chat_id, candidate.start, candidate.end, exclude_user_id=bot_id
-        )
-        if window:
-            loaded.append((candidate, window, select_focus(window, candidate.key_ids)))
+        found = await load_candidate_focus(chat_id, candidate, bot_id)
+        if found:
+            loaded.append((candidate, *found))
     if not loaded:
         return []
 

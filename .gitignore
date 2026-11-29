@@ -3,3 +3,13 @@ __pycache__/
 .pytest_cache/
 .venv/
 .env
+
+# Personal assistant: private datasets, exports, local prompts and state
+recap/data/
+recap/prompts/*.local.md
+**/result.json
+*.json.gz
+*.jsonl
+*.jsonl.gz
+ChatExport_*/
+.env.*
