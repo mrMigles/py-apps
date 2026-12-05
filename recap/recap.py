@@ -65,127 +65,129 @@ logging.getLogger("telegram.ext").setLevel(logging.INFO)
 # Configuration and globals
 # ==========================
 #
-# The ONLY place where environment variables are read: every other module
+# The ONLY place where environment variables are read. Every variable is read
+# with a literal os.getenv call and a quoted name (PyManager discovers variables by
+# searching for exactly that), the _env_* helpers only convert the value. Every other module
 # keeps plain defaults that are overridden below. Required for Recap:
 # TELEGRAM_BOT_TOKEN, OPENAI_TOKEN. The assistant additionally needs
 # ASSISTANT_BOT_TOKEN and ASSISTANT_OWNER_USER_ID; without them it stays off
 # and Recap works as usual. Everything else is optional.
 
 
-def _env_str(name: str, default: Optional[str] = None) -> Optional[str]:
-  value = os.getenv(name)
+def _env_str(value: Optional[str], default: Optional[str] = None) -> Optional[str]:
+  """A raw os.getenv() value: stripped, empty means unset."""
   return value.strip() if value and value.strip() else default
 
 
-def _env_num(name: str, default, cast):
-  """A number from the environment; an invalid value is logged and replaced by the default."""
-  value = _env_str(name)
+def _env_num(value: Optional[str], default, cast):
+  """A number; an invalid value is logged and replaced by the default."""
+  value = _env_str(value)
   if value is None:
     return default
   try:
     return cast(value)
   except ValueError:
-    logger.warning("Ignoring invalid %s=%r, using %r", name, value, default)
+    logger.warning("Ignoring invalid number %r in the environment, using %r", value, default)
     return default
 
 
-def _env_int(name: str, default):
-  return _env_num(name, default, int)
+def _env_int(value: Optional[str], default: Optional[int] = None) -> Optional[int]:
+  return _env_num(value, default, int)
 
 
-def _env_float(name: str, default: float) -> float:
-  return _env_num(name, default, float)
+def _env_float(value: Optional[str], default: float) -> float:
+  return _env_num(value, default, float)
 
 
-def _env_bool(name: str, default: bool) -> bool:
-  value = _env_str(name)
+def _env_bool(value: Optional[str], default: bool) -> bool:
+  value = _env_str(value)
   return default if value is None else value.lower() in ("1", "true", "yes", "on")
 
 
-def _env_ids(name: str) -> Set[int]:
+def _env_ids(value: Optional[str]) -> Set[int]:
   ids = set()
-  for part in (_env_str(name) or "").replace(";", ",").split(","):
+  for part in (_env_str(value) or "").replace(";", ",").split(","):
     part = part.strip()
     if part:
       try:
         ids.add(int(part))
       except ValueError:
-        logger.warning("Ignoring non-numeric id in %s", name)
+        logger.warning("Ignoring non-numeric chat/user id %r in the environment", part)
   return ids
 
 
 # --- Recap: Telegram and LLM ---
-TELEGRAM_BOT_TOKEN = _env_str("TELEGRAM_BOT_TOKEN")
-OPENAI_TOKEN = _env_str("OPENAI_TOKEN")  # API key of the OpenAI-compatible LLM provider
-RECAP_LLM_URL = _env_str("RECAP_LLM_URL", "https://api.openai.com/v1")
-RECAP_MODEL = _env_str("RECAP_OPENAI_MODEL", "google/gemini-2.5-flash-lite")
-RECAP_LLM_TIMEOUT = _env_float("RECAP_LLM_TIMEOUT_SECONDS", 120.0)
-TRANSCRIPTION_MODEL = _env_str("RECAP_TRANSCRIPTION_MODEL", "openai/whisper-large-v3")
-TRANSCRIPTION_LANGUAGE = _env_str("RECAP_TRANSCRIPTION_LANGUAGE")
-IMAGE_MODEL_BIG = _env_str("RECAP_IMAGE_MODEL_BIG", "google/gemini-3.1-flash-lite")  # single images
-IMAGE_MODEL_SIMPLE = _env_str("RECAP_IMAGE_MODEL_SIMPLE", "google/gemini-2.5-flash-lite")  # albums
-LOG_RAW_UPDATES = _env_bool("RECAP_LOG_RAW_UPDATES", False)
+TELEGRAM_BOT_TOKEN = _env_str(os.getenv("TELEGRAM_BOT_TOKEN"))
+OPENAI_TOKEN = _env_str(os.getenv("OPENAI_TOKEN"))  # API key of the OpenAI-compatible LLM provider
+RECAP_LLM_URL = _env_str(os.getenv("RECAP_LLM_URL"), "https://api.openai.com/v1")
+RECAP_MODEL = _env_str(os.getenv("RECAP_OPENAI_MODEL"), "google/gemini-2.5-flash-lite")
+RECAP_LLM_TIMEOUT = _env_float(os.getenv("RECAP_LLM_TIMEOUT_SECONDS"), 120.0)
+TRANSCRIPTION_MODEL = _env_str(os.getenv("RECAP_TRANSCRIPTION_MODEL"), "openai/whisper-large-v3")
+TRANSCRIPTION_LANGUAGE = _env_str(os.getenv("RECAP_TRANSCRIPTION_LANGUAGE"))
+IMAGE_MODEL_BIG = _env_str(os.getenv("RECAP_IMAGE_MODEL_BIG"), "google/gemini-3.1-flash-lite")  # single images
+IMAGE_MODEL_SIMPLE = _env_str(os.getenv("RECAP_IMAGE_MODEL_SIMPLE"), "google/gemini-2.5-flash-lite")  # albums
+LOG_RAW_UPDATES = _env_bool(os.getenv("RECAP_LOG_RAW_UPDATES"), False)
 
 # --- Recap: persistent search (PostgreSQL + pgvector; off without PG_DATABASE) ---
-PG_HOST = _env_str("PG_HOST", "localhost")
-PG_PORT = _env_int("PG_PORT", 5432)
-PG_DATABASE = _env_str("PG_DATABASE")
-PG_USERNAME = _env_str("PG_USERNAME", "")
-PG_PASSWORD = _env_str("PG_PASSWORD", "")
-EMBEDDING_MODEL = _env_str("RECAP_EMBEDDING_MODEL", "openai/text-embedding-3-small")
-EMBEDDING_DIM = _env_int("RECAP_EMBEDDING_DIM", 1536)
-INDEX_INTERVAL = _env_int("RECAP_INDEX_INTERVAL_SECONDS", 120)
-INDEX_BATCH = _env_int("RECAP_INDEX_BATCH", 60)
+PG_HOST = _env_str(os.getenv("PG_HOST"), "localhost")
+PG_PORT = _env_int(os.getenv("PG_PORT"), 5432)
+PG_DATABASE = _env_str(os.getenv("PG_DATABASE"))
+PG_USERNAME = _env_str(os.getenv("PG_USERNAME"), "")
+PG_PASSWORD = _env_str(os.getenv("PG_PASSWORD"), "")
+EMBEDDING_MODEL = _env_str(os.getenv("RECAP_EMBEDDING_MODEL"), "openai/text-embedding-3-small")
+EMBEDDING_DIM = _env_int(os.getenv("RECAP_EMBEDDING_DIM"), 1536)
+INDEX_INTERVAL = _env_int(os.getenv("RECAP_INDEX_INTERVAL_SECONDS"), 120)
+INDEX_BATCH = _env_int(os.getenv("RECAP_INDEX_BATCH"), 60)
 
 # --- Personal AI assistant (see recap_assistant.py; defaults in AssistantConfig) ---
 _A = recap_assistant.AssistantConfig()
 ASSISTANT_CONFIG = recap_assistant.AssistantConfig(
     # On by default, but dormant until the bot token and the owner id are set.
-    enabled=_env_bool("ASSISTANT_ENABLED", True),
-    bot_token=_env_str("ASSISTANT_BOT_TOKEN"),
-    owner_user_id=_env_int("ASSISTANT_OWNER_USER_ID"),
-    owner_name=_env_str("ASSISTANT_OWNER_NAME", ""),
-    owner_username=(_env_str("ASSISTANT_OWNER_USERNAME") or "").lstrip("@"),
-    owner_wait=_env_float("ASSISTANT_OWNER_WAIT_SECONDS", _A.owner_wait),
-    allowed_chat_ids=_env_ids("ASSISTANT_ALLOWED_CHAT_IDS"),
+    enabled=_env_bool(os.getenv("ASSISTANT_ENABLED"), True),
+    bot_token=_env_str(os.getenv("ASSISTANT_BOT_TOKEN")),
+    owner_user_id=_env_int(os.getenv("ASSISTANT_OWNER_USER_ID")),
+    owner_name=_env_str(os.getenv("ASSISTANT_OWNER_NAME"), ""),
+    owner_username=(_env_str(os.getenv("ASSISTANT_OWNER_USERNAME")) or "").lstrip("@"),
+    owner_wait=_env_float(os.getenv("ASSISTANT_OWNER_WAIT_SECONDS"), _A.owner_wait),
+    allowed_chat_ids=_env_ids(os.getenv("ASSISTANT_ALLOWED_CHAT_IDS")),
     # The LLM: by default the same provider, key and model as Recap.
-    model=_env_str("ASSISTANT_MODEL", _env_str("RECAP_OPENAI_MODEL", _A.model)),
-    llm_url=_env_str("ASSISTANT_LLM_URL", RECAP_LLM_URL),
-    llm_token=_env_str("ASSISTANT_LLM_TOKEN", OPENAI_TOKEN),
-    llm_timeout=_env_float("ASSISTANT_LLM_TIMEOUT_SECONDS", _A.llm_timeout),
-    max_parallel=_env_int("ASSISTANT_MAX_PARALLEL_REQUESTS", _A.max_parallel),
-    max_input_tokens=_env_int("ASSISTANT_MAX_INPUT_TOKENS", _A.max_input_tokens),
-    max_output_tokens=_env_int("ASSISTANT_MAX_OUTPUT_TOKENS", _A.max_output_tokens),
-    system_prompt_path=_env_str("ASSISTANT_SYSTEM_PROMPT_PATH"),
-    data_dir=_env_str("ASSISTANT_DATA_DIR", _A.data_dir),
-    style_import_paths=[p.strip() for p in (_env_str("ASSISTANT_STYLE_IMPORT_PATH") or "").split(os.pathsep) if p.strip()],
-    context_messages=_env_int("ASSISTANT_CONTEXT_MESSAGES", _A.context_messages),
-    style_top_k=_env_int("ASSISTANT_STYLE_TOP_K", _A.style_top_k),
-    search_top_k=_env_int("ASSISTANT_SEARCH_TOP_K", _A.search_top_k),
-    max_search_iterations=_env_int("ASSISTANT_MAX_SEARCH_ITERATIONS", _A.max_search_iterations),
-    dry_run=_env_bool("ASSISTANT_DRY_RUN", _A.dry_run),
-    dry_run_preview=_env_bool("ASSISTANT_DRY_RUN_PREVIEW", _A.dry_run_preview),
-    debounce=_env_float("ASSISTANT_DEBOUNCE_SECONDS", _A.debounce),
-    cooldown=_env_float("ASSISTANT_COOLDOWN_SECONDS", _A.cooldown),
-    max_batch_wait=_env_float("ASSISTANT_MAX_BATCH_WAIT_SECONDS", _A.max_batch_wait),
-    same_author_extension=_env_float("ASSISTANT_SAME_AUTHOR_EXTENSION_SECONDS", _A.same_author_extension),
-    max_messages_per_response=_env_int("ASSISTANT_MAX_MESSAGES_PER_RESPONSE", _A.max_messages_per_response),
-    max_pending=_env_int("ASSISTANT_MAX_PENDING_TRIGGERS", _A.max_pending),
-    trigger_ttl=_env_float("ASSISTANT_TRIGGER_TTL_SECONDS", _A.trigger_ttl),
-    max_message_chars=_env_int("ASSISTANT_MAX_MESSAGE_CHARS", _A.max_message_chars),
-    chars_per_second=_env_float("ASSISTANT_CHARS_PER_SECOND", _A.chars_per_second),
-    min_delay=_env_float("ASSISTANT_MIN_DELAY_SECONDS", _A.min_delay),
-    max_delay=_env_float("ASSISTANT_MAX_DELAY_SECONDS", _A.max_delay),
-    media_wait=_env_float("ASSISTANT_MEDIA_WAIT_SECONDS", _A.media_wait),
+    model=_env_str(os.getenv("ASSISTANT_MODEL"), _env_str(os.getenv("RECAP_OPENAI_MODEL"), _A.model)),
+    llm_url=_env_str(os.getenv("ASSISTANT_LLM_URL"), RECAP_LLM_URL),
+    llm_token=_env_str(os.getenv("ASSISTANT_LLM_TOKEN"), OPENAI_TOKEN),
+    llm_timeout=_env_float(os.getenv("ASSISTANT_LLM_TIMEOUT_SECONDS"), _A.llm_timeout),
+    max_parallel=_env_int(os.getenv("ASSISTANT_MAX_PARALLEL_REQUESTS"), _A.max_parallel),
+    max_input_tokens=_env_int(os.getenv("ASSISTANT_MAX_INPUT_TOKENS"), _A.max_input_tokens),
+    max_output_tokens=_env_int(os.getenv("ASSISTANT_MAX_OUTPUT_TOKENS"), _A.max_output_tokens),
+    system_prompt_path=_env_str(os.getenv("ASSISTANT_SYSTEM_PROMPT_PATH")),
+    data_dir=_env_str(os.getenv("ASSISTANT_DATA_DIR"), _A.data_dir),
+    style_import_paths=[p.strip() for p in (_env_str(os.getenv("ASSISTANT_STYLE_IMPORT_PATH")) or "").split(os.pathsep) if p.strip()],
+    context_messages=_env_int(os.getenv("ASSISTANT_CONTEXT_MESSAGES"), _A.context_messages),
+    style_top_k=_env_int(os.getenv("ASSISTANT_STYLE_TOP_K"), _A.style_top_k),
+    search_top_k=_env_int(os.getenv("ASSISTANT_SEARCH_TOP_K"), _A.search_top_k),
+    max_search_iterations=_env_int(os.getenv("ASSISTANT_MAX_SEARCH_ITERATIONS"), _A.max_search_iterations),
+    dry_run=_env_bool(os.getenv("ASSISTANT_DRY_RUN"), _A.dry_run),
+    dry_run_preview=_env_bool(os.getenv("ASSISTANT_DRY_RUN_PREVIEW"), _A.dry_run_preview),
+    debounce=_env_float(os.getenv("ASSISTANT_DEBOUNCE_SECONDS"), _A.debounce),
+    cooldown=_env_float(os.getenv("ASSISTANT_COOLDOWN_SECONDS"), _A.cooldown),
+    max_batch_wait=_env_float(os.getenv("ASSISTANT_MAX_BATCH_WAIT_SECONDS"), _A.max_batch_wait),
+    same_author_extension=_env_float(os.getenv("ASSISTANT_SAME_AUTHOR_EXTENSION_SECONDS"), _A.same_author_extension),
+    max_messages_per_response=_env_int(os.getenv("ASSISTANT_MAX_MESSAGES_PER_RESPONSE"), _A.max_messages_per_response),
+    max_pending=_env_int(os.getenv("ASSISTANT_MAX_PENDING_TRIGGERS"), _A.max_pending),
+    trigger_ttl=_env_float(os.getenv("ASSISTANT_TRIGGER_TTL_SECONDS"), _A.trigger_ttl),
+    max_message_chars=_env_int(os.getenv("ASSISTANT_MAX_MESSAGE_CHARS"), _A.max_message_chars),
+    chars_per_second=_env_float(os.getenv("ASSISTANT_CHARS_PER_SECOND"), _A.chars_per_second),
+    min_delay=_env_float(os.getenv("ASSISTANT_MIN_DELAY_SECONDS"), _A.min_delay),
+    max_delay=_env_float(os.getenv("ASSISTANT_MAX_DELAY_SECONDS"), _A.max_delay),
+    media_wait=_env_float(os.getenv("ASSISTANT_MEDIA_WAIT_SECONDS"), _A.media_wait),
     # Participants' consent (/assistant_consent): off by default.
-    require_consent=_env_bool("ASSISTANT_REQUIRE_CONSENT", _A.require_consent),
-    cross_chat_style=_env_bool("ASSISTANT_CROSS_CHAT_STYLE", _A.cross_chat_style),
-    notify_owner_on_defer=_env_bool("ASSISTANT_NOTIFY_OWNER_ON_DEFER", _A.notify_owner_on_defer),
-    log_content=_env_bool("ASSISTANT_LOG_CONTENT", _A.log_content),
-    known_bot_ids=_env_ids("ASSISTANT_KNOWN_BOT_IDS"),
+    require_consent=_env_bool(os.getenv("ASSISTANT_REQUIRE_CONSENT"), _A.require_consent),
+    cross_chat_style=_env_bool(os.getenv("ASSISTANT_CROSS_CHAT_STYLE"), _A.cross_chat_style),
+    notify_owner_on_defer=_env_bool(os.getenv("ASSISTANT_NOTIFY_OWNER_ON_DEFER"), _A.notify_owner_on_defer),
+    log_content=_env_bool(os.getenv("ASSISTANT_LOG_CONTENT"), _A.log_content),
+    known_bot_ids=_env_ids(os.getenv("ASSISTANT_KNOWN_BOT_IDS")),
     extra_secrets=[s for s in (TELEGRAM_BOT_TOKEN, OPENAI_TOKEN, PG_PASSWORD) if s],
 )
-ASSISTANT_STYLE_GROUP_SECONDS = _env_float("ASSISTANT_STYLE_GROUP_SECONDS", recap_assistant_style.GROUP_SECONDS)
+ASSISTANT_STYLE_GROUP_SECONDS = _env_float(os.getenv("ASSISTANT_STYLE_GROUP_SECONDS"), recap_assistant_style.GROUP_SECONDS)
 
 
 def _configure_modules() -> None:

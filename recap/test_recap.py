@@ -3186,9 +3186,22 @@ def test_env_helpers_never_break_startup_on_bad_values(monkeypatch):
     monkeypatch.setenv("X_NUM", "abc")
     monkeypatch.setenv("X_IDS", "-1001, x; 5")
     monkeypatch.setenv("X_BOOL", " Yes ")
-    assert recap._env_int("X_NUM", 7) == 7 and recap._env_float("X_NUM", 1.5) == 1.5
-    assert recap._env_ids("X_IDS") == {-1001, 5}
-    assert recap._env_bool("X_BOOL", False) is True and recap._env_bool("X_MISSING", True) is True
+    getenv = os.getenv
+    assert recap._env_int(getenv("X_NUM"), 7) == 7 and recap._env_float(getenv("X_NUM"), 1.5) == 1.5
+    assert recap._env_int(getenv("X_MISSING")) is None
+    assert recap._env_ids(getenv("X_IDS")) == {-1001, 5}
+    assert recap._env_bool(getenv("X_BOOL"), False) is True and recap._env_bool(getenv("X_MISSING"), True) is True
+
+
+def test_every_env_variable_is_visible_to_pymanager():
+    """PyManager finds variables only by literal os.getenv("NAME") / environ.get / environ["NAME"]."""
+    source = pathlib.Path(recap.__file__).read_text(encoding="utf-8")
+    found = set(re.findall(r"(?:os\.)?(?:getenv|environ\.get)\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", source))
+    used = set(re.findall(r"_env_\w+\(\s*['\"]([A-Z0-9_]+)['\"]", source))
+    assert not used, f"read without a literal os.getenv: {sorted(used)}"
+    for name in ("TELEGRAM_BOT_TOKEN", "OPENAI_TOKEN", "RECAP_LLM_URL", "RECAP_OPENAI_MODEL",
+                 "ASSISTANT_BOT_TOKEN", "ASSISTANT_OWNER_USER_ID", "PG_DATABASE", "ASSISTANT_MODEL"):
+        assert name in found
 
 
 def test_recap_pushes_configuration_into_modules(monkeypatch):
