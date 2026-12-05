@@ -65,11 +65,13 @@ _SEARCH_QUERY_PATTERN = re.compile(
 # Configuration
 # ---------------------------------------------------------------------------
 
-RECAP_MODEL = os.getenv("RECAP_OPENAI_MODEL", "google/gemini-2.5-flash-lite")
-RECAP_LLM_URL = os.getenv("RECAP_LLM_URL", "https://api.openai.com/v1")
-OPENAI_TOKEN = os.getenv("OPENAI_TOKEN")
-EMBEDDING_MODEL = os.getenv("RECAP_EMBEDDING_MODEL", "openai/text-embedding-3-small")
-LLM_TIMEOUT = float(os.getenv("RECAP_LLM_TIMEOUT_SECONDS", "120"))
+# Defaults only: environment variables are read in recap.py, which overrides
+# these attributes at import time.
+RECAP_MODEL = "google/gemini-2.5-flash-lite"
+RECAP_LLM_URL = "https://api.openai.com/v1"
+OPENAI_TOKEN: Optional[str] = None
+EMBEDDING_MODEL = "openai/text-embedding-3-small"
+LLM_TIMEOUT = 120.0
 
 _client = None
 

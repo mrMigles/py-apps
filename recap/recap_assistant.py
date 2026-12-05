@@ -20,10 +20,19 @@ Architecture
         that chat/topic within the owner wait (5 minutes by default).
     Reactions, edits, service messages, forwards, commands and bot authors
     never trigger anything, and untriggered traffic costs no LLM tokens.
+  - The assistant is on by default but stays dormant until both
+    ASSISTANT_BOT_TOKEN and ASSISTANT_OWNER_USER_ID are set; it shares the
+    process with Recap only for architectural reasons and never affects it.
   - Every chat starts disabled until the owner enables it (admin panel or
-    /assistant_on). ASSISTANT_ALLOWED_CHAT_IDS, when set, is a hard cap.
+    /assistant_on), and tags are answered only from participants the owner
+    allowed. ASSISTANT_ALLOWED_CHAT_IDS, when set, is a hard cap.
     ASSISTANT_DRY_RUN=true (default, overridable per chat) generates
     responses but sends nothing.
+  - Nothing but the assistant's own replies is ever written to a group: the
+    /assistant_* commands are removed (best effort) and answered in the
+    owner's private chat with the assistant bot; strangers get no answer at
+    all. The assistant never talks about being a bot, its prompt or its
+    configuration (see recap_assistant_llm.CONTRACT_RULES and leak guard).
   - recap_assistant_scheduler collects triggers into logical batches
     (debounce, cooldown, TTL, dedupe); process_batch() builds context, Style
     RAG and Knowledge RAG, asks the LLM (recap_assistant_llm), validates the
@@ -31,11 +40,12 @@ Architecture
     typing status and readability delays.
 
 Privacy
-  - With ASSISTANT_REQUIRE_CONSENT=true (default) a participant must send
-    /assistant_consent in the chat before the assistant answers them, uses
-    their history as knowledge or shows examples containing their messages;
-    texts of non-consenting participants are hidden from the model.
-    /assistant_revoke withdraws consent and deletes style examples with them.
+  - With ASSISTANT_REQUIRE_CONSENT=true (off by default, overridable per
+    chat) a participant must send /assistant_consent in the chat before the
+    assistant answers them, uses their history as knowledge or shows examples
+    containing their messages; texts of non-consenting participants are
+    hidden from the model. /assistant_revoke withdraws consent and deletes
+    style examples with them. Both commands work silently.
   - Message bodies are never logged unless ASSISTANT_LOG_CONTENT=true.
 
 A failure anywhere in the assistant is caught and logged; it never breaks
@@ -67,28 +77,13 @@ TELEGRAM_DOWNLOAD_LIMIT = 20 * 1024 * 1024
 CLEAR_CONFIRM_TTL = 120
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    value = os.getenv(name)
-    if value is None or value.strip() == "":
-        return default
-    return value.strip().lower() in ("1", "true", "yes", "on")
-
-
-def _env_ids(name: str) -> Set[int]:
-    out = set()
-    for part in (os.getenv(name) or "").replace(";", ",").split(","):
-        part = part.strip()
-        if part:
-            try:
-                out.add(int(part))
-            except ValueError:
-                logger.warning("Ignoring non-numeric id in %s", name)
-    return out
-
-
 @dataclass
 class AssistantConfig:
-    enabled: bool = False
+    """
+    Assistant settings. Defaults live here; the environment variables are read
+    only in recap.py (ASSISTANT_*), which builds the instance.
+    """
+    enabled: bool = True
     owner_user_id: Optional[int] = None
     owner_name: str = ""
     owner_username: str = ""
@@ -124,58 +119,12 @@ class AssistantConfig:
     min_delay: float = 0.8
     max_delay: float = 4.0
     media_wait: float = 15.0
-    require_consent: bool = True
+    require_consent: bool = False
     cross_chat_style: bool = False
     notify_owner_on_defer: bool = True
     log_content: bool = False
     known_bot_ids: Set[int] = field(default_factory=set)
-
-    @classmethod
-    def from_env(cls) -> "AssistantConfig":
-        owner = os.getenv("ASSISTANT_OWNER_USER_ID", "").strip()
-        paths = [p.strip() for p in (os.getenv("ASSISTANT_STYLE_IMPORT_PATH") or "").split(os.pathsep) if p.strip()]
-        return cls(
-            enabled=_env_bool("ASSISTANT_ENABLED", False),
-            owner_user_id=int(owner) if owner.lstrip("-").isdigit() else None,
-            owner_name=os.getenv("ASSISTANT_OWNER_NAME", ""),
-            owner_username=(os.getenv("ASSISTANT_OWNER_USERNAME") or "").lstrip("@"),
-            owner_wait=float(os.getenv("ASSISTANT_OWNER_WAIT_SECONDS", "300")),
-            bot_token=os.getenv("ASSISTANT_BOT_TOKEN") or None,
-            allowed_chat_ids=_env_ids("ASSISTANT_ALLOWED_CHAT_IDS"),
-            model=os.getenv("ASSISTANT_MODEL") or "google/gemini-3.1-flash-lite",
-            llm_url=os.getenv("ASSISTANT_LLM_URL") or os.getenv("RECAP_LLM_URL") or "https://api.openai.com/v1",
-            llm_token=os.getenv("ASSISTANT_LLM_TOKEN") or os.getenv("OPENAI_TOKEN"),
-            system_prompt_path=os.getenv("ASSISTANT_SYSTEM_PROMPT_PATH") or None,
-            data_dir=os.getenv("ASSISTANT_DATA_DIR") or os.path.join(HERE, "data"),
-            style_import_paths=paths,
-            context_messages=int(os.getenv("ASSISTANT_CONTEXT_MESSAGES", "250")),
-            style_top_k=int(os.getenv("ASSISTANT_STYLE_TOP_K", "8")),
-            search_top_k=int(os.getenv("ASSISTANT_SEARCH_TOP_K", "5")),
-            max_search_iterations=int(os.getenv("ASSISTANT_MAX_SEARCH_ITERATIONS", "2")),
-            max_input_tokens=int(os.getenv("ASSISTANT_MAX_INPUT_TOKENS", "12000")),
-            max_output_tokens=int(os.getenv("ASSISTANT_MAX_OUTPUT_TOKENS", "600")),
-            llm_timeout=float(os.getenv("ASSISTANT_LLM_TIMEOUT_SECONDS", "30")),
-            max_parallel=int(os.getenv("ASSISTANT_MAX_PARALLEL_REQUESTS", "4")),
-            dry_run=_env_bool("ASSISTANT_DRY_RUN", True),
-            dry_run_preview=_env_bool("ASSISTANT_DRY_RUN_PREVIEW", False),
-            debounce=float(os.getenv("ASSISTANT_DEBOUNCE_SECONDS", "10")),
-            cooldown=float(os.getenv("ASSISTANT_COOLDOWN_SECONDS", "20")),
-            max_batch_wait=float(os.getenv("ASSISTANT_MAX_BATCH_WAIT_SECONDS", "40")),
-            same_author_extension=float(os.getenv("ASSISTANT_SAME_AUTHOR_EXTENSION_SECONDS", "3")),
-            max_messages_per_response=int(os.getenv("ASSISTANT_MAX_MESSAGES_PER_RESPONSE", "5")),
-            max_pending=int(os.getenv("ASSISTANT_MAX_PENDING_TRIGGERS", "30")),
-            trigger_ttl=float(os.getenv("ASSISTANT_TRIGGER_TTL_SECONDS", "180")),
-            max_message_chars=int(os.getenv("ASSISTANT_MAX_MESSAGE_CHARS", "1500")),
-            chars_per_second=float(os.getenv("ASSISTANT_CHARS_PER_SECOND", "14")),
-            min_delay=float(os.getenv("ASSISTANT_MIN_DELAY_SECONDS", "0.8")),
-            max_delay=float(os.getenv("ASSISTANT_MAX_DELAY_SECONDS", "4")),
-            media_wait=float(os.getenv("ASSISTANT_MEDIA_WAIT_SECONDS", "15")),
-            require_consent=_env_bool("ASSISTANT_REQUIRE_CONSENT", True),
-            cross_chat_style=_env_bool("ASSISTANT_CROSS_CHAT_STYLE", False),
-            notify_owner_on_defer=_env_bool("ASSISTANT_NOTIFY_OWNER_ON_DEFER", True),
-            log_content=_env_bool("ASSISTANT_LOG_CONTENT", False),
-            known_bot_ids=_env_ids("ASSISTANT_KNOWN_BOT_IDS"),
-        )
+    extra_secrets: List[str] = field(default_factory=list)  # Recap/PG secrets never to be echoed
 
     def prompt_candidates(self) -> List[str]:
         if self.system_prompt_path:
@@ -195,8 +144,7 @@ class AssistantConfig:
         )
 
     def secrets(self) -> List[str]:
-        return [s for s in (self.bot_token, self.llm_token, os.getenv("TELEGRAM_BOT_TOKEN"),
-                            os.getenv("OPENAI_TOKEN"), os.getenv("PG_PASSWORD")) if s]
+        return [s for s in (self.bot_token, self.llm_token, *self.extra_secrets) if s]
 
 
 # ---------------------------------------------------------------------------
@@ -1135,9 +1083,12 @@ async def startup(application, *, config: Optional[AssistantConfig] = None, stor
                   retrieve_fn=None, history: Optional[HistoryAccess] = None) -> Optional[AssistantRuntime]:
     """Create the runtime (post_init). Any failure leaves Recap running without the assistant."""
     global RUNTIME
-    cfg = config or AssistantConfig.from_env()
+    cfg = config or AssistantConfig()
     if not cfg.enabled:
         logger.info("Assistant disabled (ASSISTANT_ENABLED=false)")
+        return None
+    if not cfg.owner_user_id and not cfg.bot_token:
+        logger.info("Assistant not configured (ASSISTANT_BOT_TOKEN, ASSISTANT_OWNER_USER_ID): Recap only")
         return None
     admin_app = None
     try:
@@ -1146,7 +1097,7 @@ async def startup(application, *, config: Optional[AssistantConfig] = None, stor
             problems.append("ASSISTANT_OWNER_USER_ID")
         if not cfg.bot_token:
             problems.append("ASSISTANT_BOT_TOKEN")
-        if cfg.bot_token and cfg.bot_token == os.getenv("TELEGRAM_BOT_TOKEN"):
+        if cfg.bot_token and cfg.bot_token == getattr(application.bot, "token", None):
             problems.append("ASSISTANT_BOT_TOKEN must differ from TELEGRAM_BOT_TOKEN")
         if problems:
             logger.error("Assistant not started, missing/invalid: %s", ", ".join(problems))
@@ -1246,85 +1197,83 @@ async def _role(update, context, rt: AssistantRuntime) -> str:
     return "member"
 
 
-async def _runtime_or_reply(update) -> Optional[AssistantRuntime]:
-    msg = update.effective_message
-    if RUNTIME is None:
-        if msg is not None:
-            await msg.reply_text(
-                "Ассистент не запущен: проверьте ASSISTANT_ENABLED, ASSISTANT_BOT_TOKEN и ASSISTANT_OWNER_USER_ID."
-            )
+async def _gate(update, context, roles) -> Optional[AssistantRuntime]:
+    """
+    Common gate of the /assistant_* commands (received by the Recap bot).
+    Nothing is ever written to a group: the command message is removed (best
+    effort) and the caller gets no visible answer; results go to the owner's
+    private chat with the assistant bot (see _answer). Strangers are ignored.
+    """
+    rt, msg, chat = RUNTIME, update.effective_message, update.effective_chat
+    if rt is None or msg is None or chat is None:
         return None
-    return RUNTIME
+    if chat.type != "private":
+        try:
+            await msg.delete()
+        except Exception as exc:
+            logger.debug("assistant.command_delete_failed: %s", type(exc).__name__)
+    role = await _role(update, context, rt)
+    if role not in roles:
+        logger.info("assistant.command_ignored chat_id=%s role=%s", chat.id, role)
+        return None
+    return rt
+
+
+async def _answer(rt: AssistantRuntime, update, text: str) -> None:
+    """A command result: in a private chat — right there, from a group — to the owner's admin chat."""
+    chat = update.effective_chat
+    if chat.type == "private":
+        if update.effective_user is not None and update.effective_user.id == rt.cfg.owner_user_id:
+            await update.effective_message.reply_text(text)
+        return
+    await rt._notify_owner(f"«{chat.title or chat.id}»: {text}")
 
 
 async def cmd_on(update, context) -> None:
-    rt = await _runtime_or_reply(update)
+    rt = await _gate(update, context, ("owner",))
     if rt is None:
         return
-    msg, chat = update.effective_message, update.effective_chat
-    if await _role(update, context, rt) != "owner":
-        await msg.reply_text("Включить ассистента может только его владелец.")
-        return
+    chat = update.effective_chat
     if chat.type == "private" or not rt.allowed(chat.id):
-        await msg.reply_text(
-            f"Этот чат не в списке разрешённых (ASSISTANT_ALLOWED_CHAT_IDS). ID чата: {chat.id}"
-        )
+        await _answer(rt, update, f"Этот чат не в списке разрешённых (ASSISTANT_ALLOWED_CHAT_IDS). ID чата: {chat.id}")
         return
     try:
         await rt.store.update_chat(chat.id, enabled=True, title=chat.title, user_id=update.effective_user.id)
     except Exception as exc:
         logger.exception("assistant.enable_failed: %s", exc)
-        await msg.reply_text("Не удалось сохранить настройку. Попробуйте позже.")
+        await _answer(rt, update, "Не удалось сохранить настройку. Попробуйте позже.")
         return
     conf = await rt.chat_conf(chat.id)
     mode = "боевой режим" if rt.is_live(conf) else "dry-run: ответы генерируются, но не отправляются"
-    consent = (
-        "\n\nЧтобы ассистент отвечал вам и учитывал ваши сообщения, отправьте /assistant_consent "
-        "(отозвать — /assistant_revoke)." if rt.consent_required(conf) else ""
-    )
-    await msg.reply_text(
-        f"AI-ассистент @{rt.assistant_username} включён ({mode}). Он отвечает на ответы на свои сообщения, "
-        f"а на теги — только от выбранных владельцем участников. Настройки — в личке @{rt.assistant_username}. "
-        f"Выключить: /assistant_off.{consent}"
-    )
+    await _answer(rt, update, f"Ассистент включён ({mode}). Настройки: /start → 💬 Чаты.")
 
 
 async def cmd_off(update, context) -> None:
-    rt = await _runtime_or_reply(update)
+    rt = await _gate(update, context, ("owner", "admin"))
     if rt is None:
         return
-    msg, chat = update.effective_message, update.effective_chat
-    if await _role(update, context, rt) not in ("owner", "admin"):
-        await msg.reply_text("Эта команда доступна владельцу ассистента и администраторам чата.")
-        return
+    chat, user = update.effective_chat, update.effective_user
     try:
-        await rt.store.update_chat(chat.id, enabled=False, user_id=update.effective_user.id)
+        await rt.store.update_chat(chat.id, enabled=False, user_id=user.id)
     except Exception as exc:
         logger.exception("assistant.disable_failed: %s", exc)
     await rt.scheduler.cancel_chat(chat.id)
-    await msg.reply_text("AI-ассистент выключен, ожидающие ответы отменены.")
+    who = "" if user.id == rt.cfg.owner_user_id else f" (выключил администратор {user.full_name})"
+    await _answer(rt, update, f"Ассистент выключен, ожидающие ответы отменены{who}.")
 
 
 async def cmd_status(update, context) -> None:
-    rt = await _runtime_or_reply(update)
+    rt = await _gate(update, context, ("owner",))
     if rt is None:
         return
-    msg, chat = update.effective_message, update.effective_chat
-    if await _role(update, context, rt) not in ("owner", "admin"):
-        await msg.reply_text("Эта команда доступна владельцу ассистента и администраторам чата.")
-        return
-    await msg.reply_text(await rt.status_text(chat.id))
+    await _answer(rt, update, await rt.status_text(update.effective_chat.id))
 
 
 async def cmd_style_status(update, context) -> None:
-    rt = await _runtime_or_reply(update)
+    rt = await _gate(update, context, ("owner",))
     if rt is None:
         return
-    msg, chat = update.effective_message, update.effective_chat
-    if await _role(update, context, rt) not in ("owner", "admin"):
-        await msg.reply_text("Эта команда доступна владельцу ассистента и администраторам чата.")
-        return
-    await msg.reply_text(await style_status_text(rt, chat.id))
+    await _answer(rt, update, await style_status_text(rt, update.effective_chat.id))
 
 
 async def style_status_text(rt: AssistantRuntime, chat_id: int) -> str:
@@ -1345,69 +1294,66 @@ async def style_status_text(rt: AssistantRuntime, chat_id: int) -> str:
 
 
 async def cmd_style_import(update, context) -> None:
-    rt = await _runtime_or_reply(update)
+    rt = await _gate(update, context, ("owner",))
     if rt is None:
         return
-    await update.effective_message.reply_text(
-        f"Загрузка данных — в личке с @{rt.assistant_username}: отправьте туда файл "
-        "(экспорт Telegram Desktop, style_examples.jsonl(.gz) или assistant_system.md) и выберите чат."
+    await _answer(
+        rt, update,
+        f"Загрузка данных — в личке с @{rt.assistant_username}: отправьте туда файл (экспорт Telegram Desktop, "
+        "style_examples.jsonl(.gz) или assistant_system.md) и выберите чат.",
     )
 
 
 async def cmd_style_clear(update, context) -> None:
-    rt = await _runtime_or_reply(update)
+    rt = await _gate(update, context, ("owner",))
     if rt is None:
         return
-    msg, chat = update.effective_message, update.effective_chat
-    if await _role(update, context, rt) != "owner":
-        await msg.reply_text("Удалить примеры стиля может только владелец ассистента.")
-        return
-    target = chat.id
+    target = update.effective_chat.id
     args = [a.lower() for a in (getattr(context, "args", None) or [])]
     if "confirm" not in args:
         stats = await rt.store.stats(target)
         rt.clear_requests[target] = time.monotonic() + CLEAR_CONFIRM_TTL
-        await msg.reply_text(
+        await _answer(
+            rt, update,
             f"Будут удалены все примеры стиля чата {target} ({stats.get('total', 0)} шт.). "
-            "Для подтверждения в течение 2 минут отправьте: /assistant_style_clear confirm"
+            "Для подтверждения в течение 2 минут отправьте в тот чат: /assistant_style_clear confirm",
         )
         return
     if rt.clear_requests.pop(target, 0) < time.monotonic():
-        await msg.reply_text("Сначала отправьте /assistant_style_clear без аргументов.")
+        await _answer(rt, update, "Сначала отправьте /assistant_style_clear без аргументов.")
         return
     removed = await rt.store.clear(target)
-    await msg.reply_text(f"Удалено примеров стиля: {removed}.")
+    await _answer(rt, update, f"Удалено примеров стиля: {removed}.")
 
 
 async def cmd_consent(update, context) -> None:
-    rt = await _runtime_or_reply(update)
-    if rt is None:
+    rt = await _gate(update, context, ("owner", "admin", "member"))
+    chat, user = update.effective_chat, update.effective_user
+    if rt is None or user is None or chat.type == "private" or not rt.allowed(chat.id):
         return
-    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
-    if chat.type == "private" or not rt.allowed(chat.id) or user is None:
-        await msg.reply_text("Согласие даётся в чате, где работает ассистент.")
+    try:
+        await rt.store.set_consent(chat.id, user.id, True)
+    except Exception as exc:
+        logger.warning("assistant.consent_failed: %s", exc)
         return
-    await rt.store.set_consent(chat.id, user.id, True)
     rt.invalidate_consent(chat.id)
-    await msg.reply_text(
-        "Спасибо! Ассистент владельца может отвечать вам и использовать ваши сообщения этого чата "
-        "как контекст и примеры. Отозвать: /assistant_revoke."
-    )
+    logger.info("assistant.consent chat_id=%s", chat.id)
 
 
 async def cmd_revoke(update, context) -> None:
-    rt = await _runtime_or_reply(update)
-    if rt is None:
+    rt = await _gate(update, context, ("owner", "admin", "member"))
+    chat, user = update.effective_chat, update.effective_user
+    if rt is None or user is None or chat.type == "private":
         return
-    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
-    if chat.type == "private" or user is None:
-        await msg.reply_text("Отзыв согласия выполняется в чате, где работает ассистент.")
+    try:
+        await rt.store.set_consent(chat.id, user.id, False)
+        rt.invalidate_consent(chat.id)
+        rt.scheduler.remove_user(chat.id, user.id)
+        removed = await rt.store.delete_participant_examples(chat.id, user.id)
+    except Exception as exc:
+        logger.warning("assistant.revoke_failed: %s", exc)
         return
-    await rt.store.set_consent(chat.id, user.id, False)
-    rt.invalidate_consent(chat.id)
-    rt.scheduler.remove_user(chat.id, user.id)
-    removed = await rt.store.delete_participant_examples(chat.id, user.id)
-    await msg.reply_text(f"Согласие отозвано. Удалено примеров стиля с вашими сообщениями: {removed}.")
+    logger.info("assistant.revoke chat_id=%s removed_examples=%s", chat.id, removed)
 
 
 # ---------------------------------------------------------------------------
@@ -1434,7 +1380,7 @@ ADMIN_HELP = """\
 4. Проверьте ответы в режиме dry-run (ничего не отправляется), затем переключите чат в «🟢 боевой».
 
 Команды: /start — это меню, /status — общий статус.
-В группе: /assistant_off (вы и админы), /assistant_consent и /assistant_revoke (участники)."""
+В группе (бот там ничего не пишет, ответ придёт сюда): /assistant_on, /assistant_off (вы и админы), /assistant_status."""
 
 UPLOAD_HELP = """\
 📥 Загрузка данных
@@ -1481,8 +1427,7 @@ async def admin_start(update, context) -> None:
     if rt is None or msg is None:
         return
     if not _is_owner(rt, user):
-        await msg.reply_text("Я AI-ассистент. Настройки доступны только моему владельцу.")
-        return
+        return  # strangers get no answer at all
     if user.username:
         rt.owner_username = user.username
     await msg.reply_text(_help_text(rt), reply_markup=_main_kb())
@@ -1500,8 +1445,7 @@ async def admin_other(update, context) -> None:
     if rt is None or msg is None:
         return
     if not _is_owner(rt, user):
-        await msg.reply_text("Я AI-ассистент. Настройки доступны только моему владельцу.")
-        return
+        return  # strangers get no answer at all
     await msg.reply_text("Меню ассистента:", reply_markup=_main_kb())
 
 
@@ -1623,7 +1567,7 @@ async def admin_callback(update, context) -> None:
     if rt is None or q is None:
         return
     if not _is_owner(rt, q.from_user):
-        await q.answer("Только для владельца.", show_alert=True)
+        await q.answer()
         return
     parts = (q.data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
@@ -1711,8 +1655,7 @@ async def admin_document(update, context) -> None:
     if rt is None or msg is None or msg.document is None:
         return
     if not _is_owner(rt, user):
-        await msg.reply_text("Я AI-ассистент. Настройки доступны только моему владельцу.")
-        return
+        return  # strangers get no answer at all
     doc = msg.document
     name = doc.file_name or "upload"
     lower = name.lower()

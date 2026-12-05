@@ -20,7 +20,6 @@ I/O so they can be unit-tested without a database or LLM.
 import asyncio
 import json
 import logging
-import os
 import re
 from typing import List, Optional, Set
 
@@ -32,16 +31,18 @@ logger = logging.getLogger("recap-bot.index")
 # Configuration
 # ---------------------------------------------------------------------------
 
-RECAP_MODEL = os.getenv("RECAP_OPENAI_MODEL", "google/gemini-2.5-flash-lite")
-RECAP_LLM_URL = os.getenv("RECAP_LLM_URL", "https://api.openai.com/v1")
-OPENAI_TOKEN = os.getenv("OPENAI_TOKEN")
-EMBEDDING_MODEL = os.getenv("RECAP_EMBEDDING_MODEL", "openai/text-embedding-3-small")
-INDEX_INTERVAL = int(os.getenv("RECAP_INDEX_INTERVAL_SECONDS", "120"))
+# Defaults only: environment variables are read in recap.py, which overrides
+# these attributes at import time.
+RECAP_MODEL = "google/gemini-2.5-flash-lite"
+RECAP_LLM_URL = "https://api.openai.com/v1"
+OPENAI_TOKEN: Optional[str] = None
+EMBEDDING_MODEL = "openai/text-embedding-3-small"
+INDEX_INTERVAL = 120
 # A batch of messages must fit in one LLM response as strict JSON. Keeping this
 # small prevents the response from overflowing max_tokens (which would truncate
 # the JSON, fail parsing and stall the pipeline on the same batch forever).
-INDEX_BATCH = int(os.getenv("RECAP_INDEX_BATCH", "60"))
-LLM_TIMEOUT = float(os.getenv("RECAP_LLM_TIMEOUT_SECONDS", "120"))
+INDEX_BATCH = 60
+LLM_TIMEOUT = 120.0
 EMBED_TEXT_CHARS = 2000
 
 _client = None

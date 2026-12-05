@@ -63,7 +63,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set,
 logger = logging.getLogger("recap-bot.assistant.style")
 
 SCHEMA_VERSION = 1
-GROUP_SECONDS = float(os.getenv("ASSISTANT_STYLE_GROUP_SECONDS", "20"))
+GROUP_SECONDS = 20.0  # overridden by recap.py (ASSISTANT_STYLE_GROUP_SECONDS)
 CONTEXT_MESSAGES = 8
 CONTEXT_SPAN_SECONDS = 3 * 3600
 CONTEXT_TEXT_CHARS = 400
@@ -284,14 +284,14 @@ class ExampleBuilder:
     def __init__(
         self, owner_id: int, source_chat_id: int, scope_chat_id: int,
         bot_ids: Iterable[int] = (), excluded_ids: Iterable[int] = (),
-        group_seconds: float = GROUP_SECONDS, dataset_version: str = "",
+        group_seconds: Optional[float] = None, dataset_version: str = "",
     ):
         self.owner_id = owner_id
         self.source_chat_id = source_chat_id
         self.scope_chat_id = scope_chat_id
         self.bot_ids = set(bot_ids)
         self.excluded_ids = set(excluded_ids)
-        self.group_seconds = group_seconds
+        self.group_seconds = GROUP_SECONDS if group_seconds is None else group_seconds
         self.dataset_version = dataset_version
         self.recent: deque = deque(maxlen=60)
         self.by_id: "OrderedDict[int, ExportMessage]" = OrderedDict()
@@ -1264,10 +1264,11 @@ def _parse_mapping(values: List[str]) -> Dict[int, int]:
 
 
 async def _cli(args) -> int:
+    import recap  # the environment is read only there; importing it configures every module
     import recap_assistant
     import recap_db
 
-    cfg = recap_assistant.AssistantConfig.from_env()
+    cfg = recap.ASSISTANT_CONFIG
     if not cfg.owner_user_id:
         print("ASSISTANT_OWNER_USER_ID is not set", file=sys.stderr)
         return 2

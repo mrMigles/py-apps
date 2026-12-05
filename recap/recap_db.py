@@ -19,22 +19,22 @@ Provides:
 
 import asyncio
 import logging
-import os
 from datetime import datetime, timedelta
 from typing import List, Optional
 
 logger = logging.getLogger("recap-bot.db")
 
 # ---------------------------------------------------------------------------
-# Configuration (read once at import time; set before importing this module)
+# Configuration: defaults only. Environment variables are read in recap.py,
+# which overrides these attributes at import time.
 # ---------------------------------------------------------------------------
 
-PG_HOST = os.getenv("PG_HOST", "localhost")
-PG_PORT = int(os.getenv("PG_PORT", "5432"))
-PG_DATABASE = os.getenv("PG_DATABASE")
-PG_USERNAME = os.getenv("PG_USERNAME", "")
-PG_PASSWORD = os.getenv("PG_PASSWORD", "")
-EMBEDDING_DIM = int(os.getenv("RECAP_EMBEDDING_DIM", "1536"))
+PG_HOST = "localhost"
+PG_PORT = 5432
+PG_DATABASE: Optional[str] = None
+PG_USERNAME = ""
+PG_PASSWORD = ""
+EMBEDDING_DIM = 1536
 
 # ---------------------------------------------------------------------------
 # State (module-level singletons)
@@ -128,7 +128,9 @@ def wake_indexer() -> None:
 # Schema bootstrap
 # ---------------------------------------------------------------------------
 
-_SCHEMA_SQL = f"""
+def _schema_sql() -> str:
+    """Built on use: EMBEDDING_DIM is configured after import."""
+    return f"""
 CREATE EXTENSION IF NOT EXISTS vector;
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -270,7 +272,7 @@ CREATE TABLE IF NOT EXISTS assistant_imports (
 
 async def _bootstrap_schema() -> None:
     async with _pool.connection() as conn:
-        await conn.execute(_SCHEMA_SQL)
+        await conn.execute(_schema_sql())
     logger.info("DB schema bootstrapped (embedding_dim=%s)", EMBEDDING_DIM)
 
 
