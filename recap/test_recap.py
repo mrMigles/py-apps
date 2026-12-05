@@ -3286,3 +3286,119 @@ async def test_e2e_prompt_extraction_attempt_reaches_no_one(assistant):
     await a.clock.advance(30)
     assert len(a.llm.prompts) == 2
     assert not _sent(a.afake) and not a.fake.sent("sendMessage")
+
+
+# ---------------------------------------------------------------------------
+# Keyword and streak triggers
+# ---------------------------------------------------------------------------
+
+def test_keyword_hit_is_a_case_insensitive_substring():
+    assert recap_assistant.keyword_hit("Кто на ФУТБОЛЕ был?", ["хоккей", "футбол"]) == "футбол"
+    assert recap_assistant.keyword_hit("Kafka упала", ["kafka"]) == "kafka"
+    assert recap_assistant.keyword_hit("ничего такого", ["футбол"]) is None
+    assert recap_assistant.keyword_hit("", ["футбол"]) is None
+    assert recap_assistant.parse_keywords("футбол, Кафка\n ;  x ;деплой  прода") == ["футбол", "Кафка", "деплой прода"]
+
+
+@pytest.mark.asyncio
+async def test_e2e_keyword_is_answered_like_an_owner_tag(assistant):
+    a = assistant
+    await a.rt.update_conf(GROUP_ID, keywords=["футбол"], owner_wait_seconds=60)
+    a.llm.replies = [_reply(1, "в субботу в 7")]
+    await deliver(a.app, _amsg("Когда ФУТБОЛ?", 1))
+    await deliver(a.app, _amsg("/футбол", 2))                     # commands never trigger
+    await a.clock.advance(30)
+    assert not a.llm.prompts                                      # waiting for the owner
+    await a.clock.advance(45)
+    assert len(a.llm.prompts) == 1 and "(keyword)" in a.llm.prompts[0][1]
+    assert '"keyword"' in a.llm.prompts[0][0]
+    (sent,) = _sent(a.afake)
+    assert sent["reply_parameters"]["message_id"] == 1
+
+
+@pytest.mark.asyncio
+async def test_e2e_keyword_respects_taggers_and_owner_activity(assistant):
+    a = assistant
+    await a.rt.update_conf(GROUP_ID, keywords=["футбол"], owner_wait_seconds=60,
+                           all_taggers=False, allowed_taggers=[AUTHOR_ID])
+    await deliver(a.app, _amsg("футбол будет?", 1, user_id=OTHER_ID))   # not on the list
+    await deliver(a.app, _amsg("футбол будет?", 2))
+    await a.clock.advance(30)
+    await deliver(a.app, _amsg("будет", 3, user_id=OWNER_ID))           # the owner is around
+    await a.clock.advance(120)
+    assert not a.llm.prompts and not _sent(a.afake)
+
+
+@pytest.mark.asyncio
+async def test_e2e_streak_without_answer_triggers_one_response(assistant):
+    a = assistant
+    await a.rt.update_conf(GROUP_ID, streak_messages=3, streak_seconds=120)
+    a.llm.replies = [_reply(3, "да, видел, норм идея")]
+    await deliver(a.app, _amsg("смотрите что нашёл", 1))
+    await deliver(a.app, _amsg("вот тут интересно", 2))
+    await a.clock.advance(60)
+    assert not a.llm.prompts                                      # only two in a row
+    await deliver(a.app, _amsg("ну что скажете?", 3))
+    await a.clock.advance(100)
+    await deliver(a.app, _amsg("алё", 4))                         # the author again: silence restarts
+    await a.clock.advance(100)
+    assert not a.llm.prompts
+    await a.clock.advance(40)
+    assert len(a.llm.prompts) == 1
+    user = a.llm.prompts[0][1]
+    assert "(streak)" in user and "смотрите что нашёл" in user and "алё" in user
+    (sent,) = _sent(a.afake)
+    assert int(sent["chat_id"]) == GROUP_ID
+    # The next streak needs N new messages.
+    await deliver(a.app, _amsg("спасибо", 5))
+    await a.clock.advance(300)
+    assert len(a.llm.prompts) == 1
+
+
+@pytest.mark.asyncio
+async def test_e2e_streak_is_cancelled_by_anyone_answering_and_off_by_default(assistant):
+    a = assistant
+    for i in range(1, 6):
+        await deliver(a.app, _amsg(f"сообщение {i}", i))
+    await a.clock.advance(1000)
+    assert not a.llm.prompts                                      # off by default
+
+    await a.rt.update_conf(GROUP_ID, streak_messages=2, streak_seconds=60)
+    await deliver(a.app, _amsg("раз", 10))
+    await deliver(a.app, _amsg("два", 11))
+    await a.clock.advance(30)
+    await deliver(a.app, _amsg("ну да", 12, user_id=OTHER_ID))    # somebody answered
+    await a.clock.advance(120)
+    assert not a.llm.prompts
+    await deliver(a.app, _amsg("три", 13))
+    await deliver(a.app, _amsg("четыре", 14))
+    await a.clock.advance(30)
+    await deliver(a.app, _amsg("ага", 15, user_id=OWNER_ID))      # the owner answered
+    await a.clock.advance(120)
+    assert not a.llm.prompts and not _sent(a.afake)
+
+
+@pytest.mark.asyncio
+async def test_admin_panel_configures_keywords_and_streaks(assistant):
+    a = assistant
+    await admin_press(a, f"adm:c:{GROUP_ID}")
+    view = a.afake.sent("editMessageText")[-1]
+    assert {f"adm:kw:{GROUP_ID}", f"adm:sn:{GROUP_ID}", f"adm:sw:{GROUP_ID}"} <= set(_buttons_of(view))
+    assert "Ключевые слова: нет" in view["text"] and "Серия сообщений без ответа: выкл" in view["text"]
+
+    await admin_press(a, f"adm:kwa:{GROUP_ID}")
+    await admin_text(a, "футбол, Кафка\nдеплой")
+    reply = _sent(a.afake)[-1]
+    assert "Добавлено слов: 3" in reply["text"] and f"adm:kwd:{GROUP_ID}:1" in _buttons_of(reply)
+    await admin_text(a, "ещё слово")                               # not waiting any more: just the menu
+    assert (await a.rt.chat_conf(GROUP_ID))["keywords"] == ["футбол", "Кафка", "деплой"]
+    await admin_press(a, f"adm:kwd:{GROUP_ID}:1")
+    assert (await a.rt.chat_conf(GROUP_ID))["keywords"] == ["футбол", "деплой"]
+
+    await admin_press(a, f"adm:sn:{GROUP_ID}")                     # off → 2
+    await admin_press(a, f"adm:sn:{GROUP_ID}")                     # 2 → 3
+    await admin_press(a, f"adm:sw:{GROUP_ID}")                     # 5 → 10 minutes
+    conf = await a.rt.chat_conf(GROUP_ID)
+    assert conf["streak_messages"] == 3 and conf["streak_seconds"] == 600
+    await admin_press(a, f"adm:c:{GROUP_ID}")
+    assert "3 подряд, 10 мин без ответа" in a.afake.sent("editMessageText")[-1]["text"]

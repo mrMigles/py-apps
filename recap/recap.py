@@ -143,7 +143,7 @@ ASSISTANT_CONFIG = recap_assistant.AssistantConfig(
     # On by default, but dormant until the bot token and the owner id are set.
     enabled=_env_bool("ASSISTANT_ENABLED", True),
     bot_token=_env_str("ASSISTANT_BOT_TOKEN"),
-    owner_user_id=_env_int("ASSISTANT_OWNER_USER_ID", None),
+    owner_user_id=_env_int("ASSISTANT_OWNER_USER_ID"),
     owner_name=_env_str("ASSISTANT_OWNER_NAME", ""),
     owner_username=(_env_str("ASSISTANT_OWNER_USERNAME") or "").lstrip("@"),
     owner_wait=_env_float("ASSISTANT_OWNER_WAIT_SECONDS", _A.owner_wait),

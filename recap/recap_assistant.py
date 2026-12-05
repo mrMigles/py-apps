@@ -162,6 +162,35 @@ def _has_content(msg) -> bool:
     ))
 
 
+def is_eligible(msg, owner_id: Optional[int] = None) -> bool:
+    """
+    A new message by a human participant (not the owner) that may trigger the
+    assistant at all: no bots, channels, forwards, inline bots, edits, empty
+    service messages or commands.
+    """
+    if msg is None:
+        return False
+    user = msg.from_user
+    if user is None or user.is_bot or getattr(msg, "sender_chat", None) is not None:
+        return False
+    if owner_id is not None and user.id == owner_id:
+        return False
+    if getattr(msg, "forward_origin", None) is not None or getattr(msg, "via_bot", None) is not None:
+        return False
+    if getattr(msg, "edit_date", None) or not _has_content(msg):
+        return False
+    text = msg.text or msg.caption or ""
+    return not text.lstrip().startswith("/")
+
+
+def keyword_hit(text: str, keywords) -> Optional[str]:
+    """The first keyword contained in *text* (plain substring, case-insensitive), else None."""
+    low = (text or "").casefold()
+    if not low:
+        return None
+    return next((k for k in keywords or [] if k and k.casefold() in low), None)
+
+
 def detect_trigger(
     msg, assistant_id: Optional[int], assistant_username: Optional[str],
     owner_id: Optional[int] = None, owner_username: Optional[str] = None,
@@ -169,21 +198,10 @@ def detect_trigger(
     """
     'reply' (to the assistant bot), 'mention' (of the assistant bot),
     'owner_mention' (of the owner), 'owner_reply' (reply to the owner) or None.
-    Uses entities and user ids only.
+    Uses entities and user ids only. Keyword and streak triggers depend on
+    per-chat settings and are detected in AssistantRuntime.observe.
     """
-    if msg is None or assistant_id is None:
-        return None
-    user = msg.from_user
-    if user is None or user.is_bot or getattr(msg, "sender_chat", None) is not None:
-        return None
-    if owner_id is not None and user.id == owner_id:
-        return None
-    if getattr(msg, "forward_origin", None) is not None or getattr(msg, "via_bot", None) is not None:
-        return None
-    if getattr(msg, "edit_date", None) or not _has_content(msg):
-        return None
-    text = msg.text or msg.caption or ""
-    if text.lstrip().startswith("/"):
+    if assistant_id is None or not is_eligible(msg, owner_id):
         return None
 
     reply = msg.reply_to_message
@@ -228,6 +246,9 @@ CHAT_DEFAULTS: Dict[str, Any] = {
     "reply_owner": False,         # treat replies to the owner like tags (after the wait)
     "all_taggers": False,         # tags from everybody, not only allowed_taggers
     "allowed_taggers": [],        # user ids whose tags are answered
+    "keywords": [],               # answer messages containing any of them (substring, any case)
+    "streak_messages": 0,         # N messages in a row by one person without an answer; 0: off
+    "streak_seconds": 300,        # ... and nobody (incl. the owner) wrote for that long
     "dry_run": None,              # None: ASSISTANT_DRY_RUN
     "require_consent": None,      # None: ASSISTANT_REQUIRE_CONSENT
     "people": {},                 # user id -> display name (seen participants)
@@ -239,6 +260,9 @@ def chat_config(row: Optional[dict]) -> Dict[str, Any]:
     if row and isinstance(row.get("config"), dict):
         conf.update({k: v for k, v in row["config"].items() if k in CHAT_DEFAULTS})
     conf["allowed_taggers"] = [int(u) for u in conf.get("allowed_taggers") or []]
+    conf["keywords"] = [str(k) for k in conf.get("keywords") or [] if str(k).strip()]
+    conf["streak_messages"] = int(conf.get("streak_messages") or 0)
+    conf["streak_seconds"] = float(conf.get("streak_seconds") or CHAT_DEFAULTS["streak_seconds"])
     conf["people"] = {str(k): str(v) for k, v in (conf.get("people") or {}).items()}
     return conf
 
@@ -309,6 +333,9 @@ class AssistantRuntime:
         self.clear_requests: Dict[int, float] = {}       # chat id -> expires
         self.pending_uploads: Dict[str, dict] = {}       # token -> uploaded file awaiting a target chat
         self.people: Dict[int, "OrderedDict[int, str]"] = {}  # chat -> participants seen (memory)
+        # (chat, topic) -> (user id, messages in a row) for streak triggers.
+        self.streaks: "OrderedDict[tuple, tuple]" = OrderedDict()
+        self.pending_input: Optional[dict] = None  # admin panel: waiting for the owner's text (keywords)
         self.known_chats: Dict[int, str] = {}            # group chats seen by the Recap bot
         self.owner_username: str = cfg.owner_username
         self.admin_app = None
@@ -433,12 +460,23 @@ class AssistantRuntime:
 
         if user is not None and user.id == self.cfg.owner_user_id:
             if not text.lstrip().startswith("/"):
+                self.streaks.pop((chat.id, topic), None)
                 self.scheduler.owner_message(chat.id, topic, reply_id)
             return
 
+        eligible = is_eligible(msg, self.cfg.owner_user_id)
+        streak = 0
+        if eligible:
+            # Somebody else wrote: a held streak of another person got its answer.
+            self.scheduler.participant_message(chat.id, topic, user.id)
+            streak = self._count_streak(chat.id, topic, user.id)
         kind = detect_trigger(
             msg, self.assistant_id, self.assistant_username, self.cfg.owner_user_id, self.owner_username,
         )
+        if kind is None and eligible and keyword_hit(text, conf["keywords"]):
+            kind = "keyword"
+        if kind is None and eligible and conf["streak_messages"] >= 2 and streak >= conf["streak_messages"]:
+            kind = "streak"
         if kind is None:
             self.scheduler.note_message(chat.id, user.id if user else None)
             return
@@ -446,14 +484,17 @@ class AssistantRuntime:
         if kind != "reply":
             enabled_kind = {
                 "mention": conf["tag_bot"], "owner_mention": conf["tag_owner"], "owner_reply": conf["reply_owner"],
+                "keyword": True, "streak": True,
             }[kind]
             tagger_ok = conf["all_taggers"] or user.id in conf["allowed_taggers"]
             if not (enabled_kind and tagger_ok):
                 logger.info("assistant.trigger_not_allowed chat_id=%s msg_id=%s kind=%s", chat.id, msg.message_id, kind)
                 self.scheduler.note_message(chat.id, user.id)
                 return
-            if kind in ("owner_mention", "owner_reply"):
+            if kind in ("owner_mention", "owner_reply", "keyword"):
                 hold = self.owner_wait(conf)
+            elif kind == "streak":
+                hold = conf["streak_seconds"]
         allowed = await self.consented(chat.id, conf)
         if allowed is not None and user.id not in allowed:
             self.stats["no_consent"] += 1
@@ -473,6 +514,18 @@ class AssistantRuntime:
             chat.id, msg.message_id, kind, topic, trigger.media_kind, hold,
         )
         self.scheduler.add_trigger(trigger)
+        if kind == "streak":
+            self.streaks[(chat.id, topic)] = (user.id, 0)  # the next streak needs N new messages
+
+    def _count_streak(self, chat_id: int, topic: Optional[int], user_id: int) -> int:
+        """Messages in a row by *user_id* in this chat/topic, this one included."""
+        key = (chat_id, topic)
+        prev = self.streaks.pop(key, None)
+        count = prev[1] + 1 if prev and prev[0] == user_id else 1
+        self.streaks[key] = (user_id, count)
+        while len(self.streaks) > 2000:
+            self.streaks.popitem(last=False)
+        return count
 
     # -- batch pipeline -----------------------------------------------------
 
@@ -722,7 +775,7 @@ class AssistantRuntime:
             logger.info("assistant.batch_discarded batch=%s reason=disabled", cid)
             return
         if decision.action == "reply":
-            delayed = {t.message_id for t in triggers if t.kind in ("owner_mention", "owner_reply")}
+            delayed = {t.message_id for t in triggers if t.kind in ("owner_mention", "owner_reply", "keyword", "streak")}
             await self._dispatch(batch, topic, decision, outcome, live, delayed)
         elif decision.action == "defer_to_owner":
             self.stats["deferred"] += 1
@@ -829,6 +882,7 @@ class AssistantRuntime:
             await self._preview_to_owner(batch, decision)
 
     async def _after_sent(self, batch: Batch, topic, sent, reply_to) -> None:
+        self.streaks.pop((batch.chat_id, topic), None)  # the assistant answered: a streak starts anew
         try:
             await self.store.record_sent(batch.chat_id, sent.message_id, batch.batch_id, topic, reply_to)
         except Exception as exc:
@@ -1362,6 +1416,11 @@ async def cmd_revoke(update, context) -> None:
 
 ADMIN_PREFIX = "adm"
 WAIT_STEPS = [0, 60, 180, 300, 600, 900]
+STREAK_COUNTS = [0, 2, 3, 4, 5, 7, 10]
+STREAK_WAITS = [60, 180, 300, 600, 900, 1800, 3600]
+MAX_KEYWORDS = 50
+MAX_KEYWORD_CHARS = 60
+INPUT_TTL = 600
 
 ADMIN_HELP = """\
 🤖 Панель AI-ассистента
@@ -1370,7 +1429,9 @@ ADMIN_HELP = """\
 • ответы (reply) на сообщения ассистента — всем;
 • теги ассистента — только выбранным людям;
 • ваши теги (@{owner}) — только от выбранных людей и только если вы сами не написали в этот чат за время ожидания (по умолчанию 5 минут). Любое ваше сообщение в чате/топике отменяет ответ;
-• реплаи на ваши сообщения — так же, как теги (по умолчанию выключено).
+• реплаи на ваши сообщения — так же, как теги (по умолчанию выключено);
+• ключевые слова — сообщение содержит одно из ваших слов (без учёта регистра, просто вхождение) — так же, как ваши теги;
+• серия — человек написал N сообщений подряд, и за заданное время ему никто не ответил (по умолчанию выключено). Любое сообщение другого участника или ваше отменяет ответ.
 Обычные сообщения ничего не стоят: без обращения LLM не вызывается.
 
 Как начать:
@@ -1446,6 +1507,13 @@ async def admin_other(update, context) -> None:
         return
     if not _is_owner(rt, user):
         return  # strangers get no answer at all
+    pending = rt.pending_input
+    if pending and pending["expires"] > time.monotonic() and msg.text:
+        rt.pending_input = None
+        added = await _add_keywords(rt, pending["chat_id"], msg.text)
+        text, kb = await _keywords_view(rt, pending["chat_id"])
+        await msg.reply_text(f"Добавлено слов: {added}.\n\n{text}", reply_markup=kb)
+        return
     await msg.reply_text("Меню ассистента:", reply_markup=_main_kb())
 
 
@@ -1512,6 +1580,8 @@ async def _chat_view(rt: AssistantRuntime, chat_id: int):
         f"Теги {owner_tag}: {_onoff(conf['tag_owner'])} · теги бота: {_onoff(conf['tag_bot'])} · "
         f"реплаи мне: {_onoff(conf['reply_owner'])}\n"
         f"Ответы на сообщения бота: всем\n"
+        f"Ключевые слова: {', '.join(conf['keywords']) if conf['keywords'] else 'нет'}\n"
+        f"Серия сообщений без ответа: {_streak_label(conf)}\n"
         f"Кто может тегать: {taggers}\n"
         f"Согласие участников: {'требуется, дали ' + str(len(consented) - 1) if consented is not None else 'не требуется'}\n"
         f"Примеров стиля: {examples}"
@@ -1523,9 +1593,62 @@ async def _chat_view(rt: AssistantRuntime, chat_id: int):
         [(f"⏱ Ожидание: {_wait_label(rt.owner_wait(conf))}", c % "wait")],
         [(f"🏷 Теги меня {_onoff(conf['tag_owner'])}", c % "to"), (f"🤖 Теги бота {_onoff(conf['tag_bot'])}", c % "tb")],
         [(f"↩️ Реплаи мне {_onoff(conf['reply_owner'])}", c % "ro"), ("👥 Кто может тегать", c % "ppl")],
+        [(f"🔑 Слова ({len(conf['keywords'])})", c % "kw"),
+         (f"📨 Серия: {conf['streak_messages'] if conf['streak_messages'] >= 2 else 'выкл'}", c % "sn"),
+         (f"⏳ {_wait_label(conf['streak_seconds'])}", c % "sw")],
         [(f"🔐 Согласие {_onoff(rt.consent_required(conf))}", c % "cons"), ("📊 Статус", c % "st")],
         [("🧹 Очистить стиль", c % "clr"), ("⬅️ К чатам", f"{ADMIN_PREFIX}:chats")],
     ]
+    return text, _kb(rows)
+
+
+def parse_keywords(text: str) -> List[str]:
+    """Keywords from the owner's message: separated by commas, semicolons or new lines."""
+    out = []
+    for part in (text or "").replace(";", ",").replace("\n", ",").split(","):
+        word = " ".join(part.split())[:MAX_KEYWORD_CHARS]
+        if len(word) >= 2:
+            out.append(word)
+    return out
+
+
+async def _add_keywords(rt: AssistantRuntime, chat_id: int, text: str) -> int:
+    conf = await rt.chat_conf(chat_id)
+    words = list(conf["keywords"])
+    known = {w.casefold() for w in words}
+    added = 0
+    for word in parse_keywords(text):
+        if word.casefold() not in known and len(words) < MAX_KEYWORDS:
+            words.append(word)
+            known.add(word.casefold())
+            added += 1
+    await rt.update_conf(chat_id, keywords=words)
+    return added
+
+
+def _streak_label(conf: Dict[str, Any]) -> str:
+    if conf["streak_messages"] < 2:
+        return "выкл"
+    return f"{conf['streak_messages']} подряд, {_wait_label(conf['streak_seconds'])} без ответа"
+
+
+async def _keywords_view(rt: AssistantRuntime, chat_id: int):
+    conf = await rt.chat_conf(chat_id)
+    words = conf["keywords"]
+    text = (
+        "🔑 Ключевые слова\n\n"
+        "Сообщение, в котором есть одно из слов (без учёта регистра, простое вхождение: «футбол» сработает "
+        "и на «футболе»), обрабатывается как ваш тег: только от людей из «Кто может тегать» и только если "
+        "вы сами не написали в чат за время ожидания.\n\n"
+        + ("Слова: " + ", ".join(words) if words else "Слов пока нет.")
+        + "\n\nНажмите на слово, чтобы удалить."
+    )
+    rows = []
+    for i in range(0, len(words), 3):
+        rows.append([(f"❌ {w[:20]}", f"{ADMIN_PREFIX}:kwd:{chat_id}:{j}") for j, w in enumerate(words[i:i + 3], i)])
+    rows.append([("➕ Добавить", f"{ADMIN_PREFIX}:kwa:{chat_id}")]
+                + ([("🧹 Удалить все", f"{ADMIN_PREFIX}:kwc:{chat_id}")] if words else []))
+    rows.append([("⬅️ Назад", f"{ADMIN_PREFIX}:c:{chat_id}")])
     return text, _kb(rows)
 
 
@@ -1571,6 +1694,8 @@ async def admin_callback(update, context) -> None:
         return
     parts = (q.data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
+    if action != "kwa":
+        rt.pending_input = None  # any other button cancels waiting for keywords
     alert = ""
     view = None
     try:
@@ -1625,6 +1750,30 @@ async def admin_callback(update, context) -> None:
                 view = await _people_view(rt, chat_id)
             elif action == "ppl":
                 view = await _people_view(rt, chat_id)
+            elif action == "kw":
+                view = await _keywords_view(rt, chat_id)
+            elif action == "kwa":
+                rt.pending_input = {"chat_id": chat_id, "expires": time.monotonic() + INPUT_TTL}
+                view = ("Пришлите слова или фразы одним сообщением — через запятую или каждое с новой строки.",
+                        _kb([[("Отмена", f"{ADMIN_PREFIX}:kw:{chat_id}")]]))
+            elif action == "kwd":
+                words = list(conf["keywords"])
+                idx = int(parts[3])
+                if 0 <= idx < len(words):
+                    words.pop(idx)
+                    await rt.update_conf(chat_id, keywords=words)
+                view = await _keywords_view(rt, chat_id)
+            elif action == "kwc":
+                await rt.update_conf(chat_id, keywords=[])
+                view = await _keywords_view(rt, chat_id)
+            elif action == "sn":
+                current = conf["streak_messages"]
+                nxt = next((n for n in STREAK_COUNTS if n > current), STREAK_COUNTS[0])
+                await rt.update_conf(chat_id, streak_messages=nxt)
+            elif action == "sw":
+                current = int(conf["streak_seconds"])
+                nxt = next((w for w in STREAK_WAITS if w > current), STREAK_WAITS[0])
+                await rt.update_conf(chat_id, streak_seconds=nxt)
             elif action == "st":
                 text = await rt.status_text(chat_id) + "\n\n" + await style_status_text(rt, chat_id)
                 view = (text, _kb([[("⬅️ Назад", f"{ADMIN_PREFIX}:c:{chat_id}")]]))

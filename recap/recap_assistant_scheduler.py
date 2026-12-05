@@ -64,7 +64,7 @@ class Trigger:
     topic_id: Optional[int]
     user_id: int
     user_name: str
-    kind: str                      # "mention" | "reply"
+    kind: str                      # "mention" | "reply" | "owner_mention" | "owner_reply" | "keyword" | "streak"
     text: str
     received_at: float             # monotonic
     date: Optional[datetime] = None
@@ -142,6 +142,10 @@ class ChatWorker:
         while len(self._seen) > self.config.dedupe_memory:
             self._seen.popitem(last=False)
         if trigger.hold_seconds > 0:
+            if trigger.kind == "streak":  # one held streak per author and topic: the newest
+                for mid in [m for m, t in self.held.items()
+                            if t.kind == "streak" and t.user_id == trigger.user_id and t.topic_id == trigger.topic_id]:
+                    self._drop_held(mid)
             if len(self.held) >= self.config.max_pending:
                 mid, dropped = self.held.popitem(last=False)
                 task = self._hold_tasks.pop(mid, None)
@@ -195,6 +199,31 @@ class ChatWorker:
             self.chat_id, trigger.message_id, trigger.kind, trigger.topic_id, len(self.pending),
         )
         self._ensure_task()
+
+    def _drop_held(self, message_id: int) -> Optional[Trigger]:
+        task = self._hold_tasks.pop(message_id, None)
+        if task:
+            task.cancel()
+        return self.held.pop(message_id, None)
+
+    def participant_message(self, topic_id: Optional[int], user_id: int) -> None:
+        """
+        A participant (not the owner) wrote in a chat/topic. A held streak of
+        somebody else there got its answer and is dropped; the author's own
+        held streak waits the full silence again, counted from this message.
+        """
+        for mid, t in list(self.held.items()):
+            if t.kind != "streak" or t.topic_id != topic_id:
+                continue
+            if t.user_id != user_id:
+                self._drop_held(mid)
+                self.stats["answered_by_others"] = self.stats.get("answered_by_others", 0) + 1
+                logger.info("assistant.streak_answered chat_id=%s msg_id=%s", self.chat_id, mid)
+            else:
+                old = self._hold_tasks.pop(mid, None)
+                if old:
+                    old.cancel()
+                self._hold_tasks[mid] = asyncio.ensure_future(self._release_after(mid, t.hold_seconds))
 
     def note_message(self, user_id: Optional[int]) -> None:
         """An ordinary message: the author of a pending trigger may extend the window."""
@@ -366,6 +395,11 @@ class AssistantScheduler:
         w = self.workers.get(chat_id)
         if w is not None:
             w.note_message(user_id)
+
+    def participant_message(self, chat_id: int, topic_id: Optional[int], user_id: int) -> None:
+        w = self.workers.get(chat_id)
+        if w is not None:
+            w.participant_message(topic_id, user_id)
 
     def owner_message(self, chat_id: int, topic_id: Optional[int], reply_to_message_id: Optional[int]) -> None:
         w = self.workers.get(chat_id)
