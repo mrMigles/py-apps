@@ -102,6 +102,7 @@ async def close_pool() -> None:
         await _pool.close()
         _pool = None
     _search_enabled_cache.clear()
+    _assistant_chat_cache.clear()
 
 
 def get_write_queue() -> Optional[asyncio.Queue]:
@@ -196,6 +197,74 @@ ALTER TABLE messages ADD COLUMN IF NOT EXISTS fts tsvector
         to_tsvector('russian'::regconfig, translate(lower(coalesce(text, '')), 'ё', 'е'))
     ) STORED;
 CREATE INDEX IF NOT EXISTS messages_fts ON messages USING GIN (fts);
+
+-- Forum topic of a live message (NULL for imports and non-forum chats).
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS message_thread_id BIGINT;
+
+-- Personal AI assistant (see recap_assistant.py). Disabled per chat by default.
+CREATE TABLE IF NOT EXISTS assistant_chat_settings (
+    chat_id     BIGINT      PRIMARY KEY,
+    enabled     BOOLEAN     NOT NULL DEFAULT FALSE,
+    updated_by  BIGINT,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+-- Chats the assistant bot is in (title, membership) and per-chat settings
+-- configured by the owner in the assistant bot's private chat.
+ALTER TABLE assistant_chat_settings ADD COLUMN IF NOT EXISTS title TEXT;
+ALTER TABLE assistant_chat_settings ADD COLUMN IF NOT EXISTS member_status TEXT;
+ALTER TABLE assistant_chat_settings ADD COLUMN IF NOT EXISTS config JSONB NOT NULL DEFAULT '{{}}'::jsonb;
+
+CREATE TABLE IF NOT EXISTS assistant_consent (
+    chat_id     BIGINT      NOT NULL,
+    user_id     BIGINT      NOT NULL,
+    granted     BOOLEAN     NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (chat_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS assistant_style_examples (
+    example_id             TEXT         PRIMARY KEY,
+    scope_chat_id          BIGINT       NOT NULL,
+    source_chat_id         BIGINT       NOT NULL,
+    owner_user_id          BIGINT       NOT NULL,
+    source_message_ids     BIGINT[]     NOT NULL DEFAULT ARRAY[]::BIGINT[],
+    participant_ids        BIGINT[]     NOT NULL DEFAULT ARRAY[]::BIGINT[],
+    participants_verified  BOOLEAN      NOT NULL DEFAULT TRUE,
+    privacy_scope          TEXT         NOT NULL DEFAULT 'same_chat_only',
+    context                JSONB        NOT NULL,
+    response               JSONB        NOT NULL,
+    metadata               JSONB        NOT NULL DEFAULT '{{}}'::jsonb,
+    intent                 TEXT,
+    tone                   TEXT,
+    retrieval_text         TEXT         NOT NULL DEFAULT '',
+    source                 TEXT         NOT NULL DEFAULT 'export',
+    schema_version         INT          NOT NULL DEFAULT 1,
+    dataset_version        TEXT         NOT NULL DEFAULT '',
+    example_date           TIMESTAMPTZ,
+    embedding              vector({EMBEDDING_DIM}),
+    created_at             TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    retrieval_fts          tsvector GENERATED ALWAYS AS (
+        to_tsvector('russian'::regconfig, translate(lower(coalesce(retrieval_text, '')), 'ё', 'е'))
+    ) STORED
+);
+CREATE INDEX IF NOT EXISTS assistant_style_scope ON assistant_style_examples (scope_chat_id);
+CREATE INDEX IF NOT EXISTS assistant_style_fts ON assistant_style_examples USING GIN (retrieval_fts);
+
+CREATE TABLE IF NOT EXISTS assistant_sent_messages (
+    chat_id              BIGINT       NOT NULL,
+    message_id           BIGINT       NOT NULL,
+    batch_id             TEXT         NOT NULL,
+    thread_id            BIGINT,
+    reply_to_message_id  BIGINT,
+    created_at           TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (chat_id, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS assistant_imports (
+    fingerprint  TEXT         PRIMARY KEY,
+    info         JSONB        NOT NULL DEFAULT '{{}}'::jsonb,
+    created_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
 """
 
 
@@ -268,16 +337,17 @@ INSERT INTO messages (
     reply_to_message_id, reply_to_user_name, reply_to_text,
     is_forwarded, forward_from_name, forward_from_chat_title,
     forward_from_chat_username, forward_from_message_id,
-    media_source_message_id
+    media_source_message_id, message_thread_id
 ) VALUES (
     %(chat_id)s, %(message_id)s, %(chat_username)s, %(user_id)s, %(user_name)s,
     %(text)s, %(content_kind)s, %(date)s, %(is_bot)s,
     %(reply_to_message_id)s, %(reply_to_user_name)s, %(reply_to_text)s,
     %(is_forwarded)s, %(forward_from_name)s, %(forward_from_chat_title)s,
     %(forward_from_chat_username)s, %(forward_from_message_id)s,
-    %(media_source_message_id)s
+    %(media_source_message_id)s, %(message_thread_id)s
 )
 ON CONFLICT (chat_id, message_id) DO UPDATE SET
+    message_thread_id = COALESCE(EXCLUDED.message_thread_id, messages.message_thread_id),
     text         = EXCLUDED.text,
     content_kind = EXCLUDED.content_kind,
     user_name    = EXCLUDED.user_name,
@@ -292,6 +362,7 @@ async def upsert_message(row: dict) -> bool:
     """Upsert one message dict (as produced by _cm_to_db_row) into messages."""
     if not _pool or not await is_search_enabled(row["chat_id"]):
         return False
+    row = {"message_thread_id": None, **row}
     async with _pool.connection() as conn:
         await conn.execute(_UPSERT_MSG_SQL, row)
     wake_indexer()
@@ -647,6 +718,357 @@ async def count_unindexed(chat_id: int) -> int:
             (chat_id,),
         )
         return (await cur.fetchone())[0]
+
+
+# ---------------------------------------------------------------------------
+# Personal AI assistant persistence (used by recap_assistant_style.PgStore)
+# ---------------------------------------------------------------------------
+
+_assistant_chat_cache: dict[int, Optional[dict]] = {}
+
+
+def has_pool() -> bool:
+    return _pool is not None
+
+
+async def get_recent_messages(chat_id: int, limit: int, before: Optional[datetime] = None) -> List[dict]:
+    """Latest stored messages of a chat (newest last), optionally older than *before*."""
+    if not _pool or limit <= 0:
+        return []
+    conditions = ["chat_id = %(chat_id)s"]
+    params: dict = {"chat_id": chat_id, "limit": limit}
+    if before is not None:
+        conditions.append("date < %(before)s")
+        params["before"] = before
+    from psycopg.rows import dict_row
+    async with _pool.connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                f"SELECT * FROM messages WHERE {' AND '.join(conditions)} "
+                "ORDER BY date DESC, message_id DESC LIMIT %(limit)s",
+                params,
+            )
+            rows = await cur.fetchall()
+    rows.reverse()
+    return rows
+
+
+_CHAT_COLUMNS = "chat_id, enabled, title, member_status, config, updated_by"
+
+
+async def assistant_get_chat(chat_id: int) -> Optional[dict]:
+    """Assistant settings row of a chat (cached; the observer reads it on every message)."""
+    if not _pool:
+        return None
+    if chat_id in _assistant_chat_cache:
+        return _assistant_chat_cache[chat_id]
+    from psycopg.rows import dict_row
+    async with _pool.connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                f"SELECT {_CHAT_COLUMNS} FROM assistant_chat_settings WHERE chat_id = %s", (chat_id,)
+            )
+            row = await cur.fetchone()
+    _assistant_chat_cache[chat_id] = row
+    return row
+
+
+async def assistant_update_chat(
+    chat_id: int, *, enabled: Optional[bool] = None, title: Optional[str] = None,
+    member_status: Optional[str] = None, config: Optional[dict] = None, user_id: Optional[int] = None,
+) -> None:
+    """Upsert a chat row; None arguments keep the stored value."""
+    if not _pool:
+        raise RuntimeError("DB pool is not initialised")
+    from psycopg.types.json import Jsonb
+    async with _pool.connection() as conn:
+        await conn.execute(
+            """
+            INSERT INTO assistant_chat_settings
+                (chat_id, enabled, title, member_status, config, updated_by, updated_at)
+            VALUES (%(chat_id)s, COALESCE(%(enabled)s, FALSE), %(title)s, %(member_status)s,
+                    COALESCE(%(config)s, '{}'::jsonb), %(user_id)s, NOW())
+            ON CONFLICT (chat_id) DO UPDATE SET
+                enabled = COALESCE(%(enabled)s, assistant_chat_settings.enabled),
+                title = COALESCE(%(title)s, assistant_chat_settings.title),
+                member_status = COALESCE(%(member_status)s, assistant_chat_settings.member_status),
+                config = COALESCE(%(config)s, assistant_chat_settings.config),
+                updated_by = COALESCE(%(user_id)s, assistant_chat_settings.updated_by),
+                updated_at = NOW()
+            """,
+            {
+                "chat_id": chat_id, "enabled": enabled, "title": title, "member_status": member_status,
+                "config": Jsonb(config) if config is not None else None, "user_id": user_id,
+            },
+        )
+    _assistant_chat_cache.pop(chat_id, None)
+
+
+async def assistant_list_chats() -> List[dict]:
+    if not _pool:
+        return []
+    from psycopg.rows import dict_row
+    async with _pool.connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(f"SELECT {_CHAT_COLUMNS} FROM assistant_chat_settings ORDER BY chat_id")
+            return await cur.fetchall()
+
+
+async def assistant_is_enabled(chat_id: int) -> bool:
+    row = await assistant_get_chat(chat_id)
+    return bool(row and row["enabled"])
+
+
+async def assistant_set_enabled(chat_id: int, enabled: bool, user_id: Optional[int]) -> None:
+    await assistant_update_chat(chat_id, enabled=enabled, user_id=user_id)
+
+
+async def assistant_consented_users(chat_id: int) -> set:
+    if not _pool:
+        return set()
+    async with _pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT user_id FROM assistant_consent WHERE chat_id = %s AND granted", (chat_id,)
+        )
+        return {r[0] for r in await cur.fetchall()}
+
+
+async def assistant_set_consent(chat_id: int, user_id: int, granted: bool) -> None:
+    if not _pool:
+        raise RuntimeError("DB pool is not initialised")
+    async with _pool.connection() as conn:
+        await conn.execute(
+            """
+            INSERT INTO assistant_consent (chat_id, user_id, granted, updated_at)
+            VALUES (%s, %s, %s, NOW())
+            ON CONFLICT (chat_id, user_id) DO UPDATE SET
+                granted = EXCLUDED.granted, updated_at = NOW()
+            """,
+            (chat_id, user_id, granted),
+        )
+
+
+_STYLE_COLUMNS = (
+    "example_id, scope_chat_id, source_chat_id, owner_user_id, source_message_ids, "
+    "participant_ids, participants_verified, privacy_scope, context, response, metadata, "
+    "intent, tone, retrieval_text, source, schema_version, dataset_version, example_date"
+)
+
+
+async def style_upsert(rows: List[dict]) -> int:
+    """Idempotent upsert of style examples (keyed by the stable example_id)."""
+    if not _pool or not rows:
+        return 0
+    from psycopg.types.json import Jsonb
+    sql = f"""
+    INSERT INTO assistant_style_examples ({_STYLE_COLUMNS}, embedding)
+    VALUES (%(example_id)s, %(scope_chat_id)s, %(source_chat_id)s, %(owner_user_id)s,
+            %(source_message_ids)s, %(participant_ids)s, %(participants_verified)s,
+            %(privacy_scope)s, %(context)s, %(response)s, %(metadata)s, %(intent)s,
+            %(tone)s, %(retrieval_text)s, %(source)s, %(schema_version)s,
+            %(dataset_version)s, %(example_date)s, %(embedding)s::vector)
+    ON CONFLICT (example_id) DO UPDATE SET
+        scope_chat_id = EXCLUDED.scope_chat_id,
+        participant_ids = EXCLUDED.participant_ids,
+        participants_verified = EXCLUDED.participants_verified,
+        privacy_scope = EXCLUDED.privacy_scope,
+        context = EXCLUDED.context, response = EXCLUDED.response,
+        metadata = EXCLUDED.metadata, intent = EXCLUDED.intent, tone = EXCLUDED.tone,
+        retrieval_text = EXCLUDED.retrieval_text, source = EXCLUDED.source,
+        dataset_version = EXCLUDED.dataset_version,
+        embedding = COALESCE(EXCLUDED.embedding, assistant_style_examples.embedding)
+    """
+    params = []
+    for r in rows:
+        p = dict(r)
+        p["context"] = Jsonb(r["context"])
+        p["response"] = Jsonb(r["response"])
+        p["metadata"] = Jsonb(r.get("metadata") or {})
+        emb = r.get("embedding")
+        p["embedding"] = _vec_str(emb) if emb else None
+        params.append(p)
+    async with _pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.executemany(sql, params)
+    return len(rows)
+
+
+def _style_filters(scope_chat_id: int, allowed: Optional[List[int]], cross_chat: bool, params: dict) -> str:
+    params["scope"] = scope_chat_id
+    scope = "scope_chat_id = %(scope)s"
+    if cross_chat:
+        scope = f"({scope} OR privacy_scope = 'any_chat')"
+    conditions = [scope]
+    if allowed is not None:
+        params["allowed"] = allowed
+        conditions.append("participants_verified AND participant_ids <@ %(allowed)s::bigint[]")
+    return " AND ".join(conditions)
+
+
+async def style_search_vector(
+    scope_chat_id: int, embedding: List[float], allowed: Optional[List[int]],
+    cross_chat: bool, limit: int,
+) -> List[dict]:
+    if not _pool:
+        return []
+    params: dict = {"emb": _vec_str(embedding), "limit": limit}
+    where = _style_filters(scope_chat_id, allowed, cross_chat, params)
+    from psycopg.rows import dict_row
+    async with _pool.connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                f"SELECT {_STYLE_COLUMNS}, 1 - (embedding <=> %(emb)s::vector) AS score "
+                f"FROM assistant_style_examples WHERE embedding IS NOT NULL AND {where} "
+                "ORDER BY embedding <=> %(emb)s::vector LIMIT %(limit)s",
+                params,
+            )
+            return await cur.fetchall()
+
+
+async def style_search_fts(
+    scope_chat_id: int, tsquery: str, allowed: Optional[List[int]],
+    cross_chat: bool, limit: int,
+) -> List[dict]:
+    """Lexical fallback (no embedding): OR-query over the situation text."""
+    if not _pool:
+        return []
+    params: dict = {"q": tsquery, "limit": limit}
+    where = _style_filters(scope_chat_id, allowed, cross_chat, params)
+    from psycopg.rows import dict_row
+    async with _pool.connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            if tsquery:
+                await cur.execute(
+                    f"SELECT {_STYLE_COLUMNS}, ts_rank_cd(retrieval_fts, q) AS score "
+                    f"FROM assistant_style_examples, to_tsquery('russian', %(q)s) AS q "
+                    f"WHERE retrieval_fts @@ q AND {where} ORDER BY score DESC LIMIT %(limit)s",
+                    params,
+                )
+            else:
+                await cur.execute(
+                    f"SELECT {_STYLE_COLUMNS}, 0.0 AS score FROM assistant_style_examples "
+                    f"WHERE {where} ORDER BY example_date DESC NULLS LAST LIMIT %(limit)s",
+                    params,
+                )
+            return await cur.fetchall()
+
+
+async def style_stats(scope_chat_id: int) -> dict:
+    if not _pool:
+        return {}
+    async with _pool.connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT COUNT(*),
+                   COUNT(*) FILTER (WHERE embedding IS NULL),
+                   COUNT(*) FILTER (WHERE NOT participants_verified),
+                   COUNT(*) FILTER (WHERE privacy_scope = 'any_chat'),
+                   COALESCE(array_agg(DISTINCT dataset_version), ARRAY[]::TEXT[]),
+                   COALESCE(array_agg(DISTINCT source), ARRAY[]::TEXT[])
+            FROM assistant_style_examples WHERE scope_chat_id = %s
+            """,
+            (scope_chat_id,),
+        )
+        total, no_emb, unverified, any_chat, versions, sources = await cur.fetchone()
+    return {
+        "total": total, "without_embedding": no_emb, "unverified": unverified,
+        "any_chat": any_chat, "dataset_versions": sorted(v for v in versions if v is not None),
+        "sources": sorted(s for s in sources if s is not None),
+    }
+
+
+async def style_clear(scope_chat_id: int) -> int:
+    if not _pool:
+        return 0
+    async with _pool.connection() as conn:
+        cur = await conn.execute(
+            "DELETE FROM assistant_style_examples WHERE scope_chat_id = %s", (scope_chat_id,)
+        )
+        return cur.rowcount
+
+
+async def style_delete_participant(scope_chat_id: int, user_id: int) -> int:
+    if not _pool:
+        return 0
+    async with _pool.connection() as conn:
+        cur = await conn.execute(
+            "DELETE FROM assistant_style_examples "
+            "WHERE scope_chat_id = %s AND %s = ANY(participant_ids)",
+            (scope_chat_id, user_id),
+        )
+        return cur.rowcount
+
+
+async def style_missing_embeddings(limit: int) -> List[dict]:
+    if not _pool:
+        return []
+    async with _pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT example_id, retrieval_text FROM assistant_style_examples "
+            "WHERE embedding IS NULL LIMIT %s",
+            (limit,),
+        )
+        return [{"example_id": r[0], "retrieval_text": r[1]} for r in await cur.fetchall()]
+
+
+async def style_set_embeddings(pairs: List[tuple]) -> None:
+    if not _pool or not pairs:
+        return
+    async with _pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.executemany(
+                "UPDATE assistant_style_examples SET embedding = %s::vector WHERE example_id = %s",
+                [(_vec_str(emb), eid) for eid, emb in pairs],
+            )
+
+
+async def assistant_record_sent(
+    chat_id: int, message_id: int, batch_id: str,
+    thread_id: Optional[int], reply_to_message_id: Optional[int],
+) -> None:
+    if not _pool:
+        return
+    async with _pool.connection() as conn:
+        await conn.execute(
+            """
+            INSERT INTO assistant_sent_messages
+                (chat_id, message_id, batch_id, thread_id, reply_to_message_id)
+            VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING
+            """,
+            (chat_id, message_id, batch_id, thread_id, reply_to_message_id),
+        )
+
+
+async def assistant_sent_ids(chat_id: int) -> set:
+    if not _pool:
+        return set()
+    async with _pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT message_id FROM assistant_sent_messages WHERE chat_id = %s", (chat_id,)
+        )
+        return {r[0] for r in await cur.fetchall()}
+
+
+async def assistant_import_done(fingerprint: str) -> bool:
+    if not _pool:
+        return False
+    async with _pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT 1 FROM assistant_imports WHERE fingerprint = %s", (fingerprint,)
+        )
+        return (await cur.fetchone()) is not None
+
+
+async def assistant_mark_import(fingerprint: str, info: dict) -> None:
+    if not _pool:
+        return
+    from psycopg.types.json import Jsonb
+    async with _pool.connection() as conn:
+        await conn.execute(
+            "INSERT INTO assistant_imports (fingerprint, info) VALUES (%s, %s) "
+            "ON CONFLICT (fingerprint) DO UPDATE SET info = EXCLUDED.info",
+            (fingerprint, Jsonb(info)),
+        )
 
 
 # ---------------------------------------------------------------------------
