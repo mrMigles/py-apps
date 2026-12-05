@@ -55,6 +55,7 @@ Recap functionality.
 import asyncio
 import logging
 import os
+import random
 import secrets
 import tempfile
 import time
@@ -75,6 +76,16 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ASSISTANT_HANDLER_GROUP = 1
 TELEGRAM_DOWNLOAD_LIMIT = 20 * 1024 * 1024
 CLEAR_CONFIRM_TTL = 120
+PLACEHOLDER_PROMPT = os.path.join(HERE, "prompts", "assistant_system.md")
+
+
+def prompt_label(prompt) -> str:
+    """Prompt version for status texts; the bundled placeholder is called out loudly."""
+    if prompt is None:
+        return "НЕ НАЙДЕН"
+    if os.path.abspath(prompt.path) == os.path.abspath(PLACEHOLDER_PROMPT):
+        return f"⚠️ ЗАГЛУШКА ({prompt.version}) — пришлите свой assistant_system.md в админку"
+    return f"версия {prompt.version} ({os.path.basename(prompt.path)}, {len(prompt.text)} символов)"
 
 
 @dataclass
@@ -330,6 +341,7 @@ class AssistantRuntime:
         self._consent_cache: Dict[int, tuple] = {}
         self.album_members: "OrderedDict[str, Set[int]]" = OrderedDict()
         self.dry_runs: deque = deque(maxlen=20)
+        self.rng = random.Random()  # response shapes (replaced by a seeded one in tests)
         self.clear_requests: Dict[int, float] = {}       # chat id -> expires
         self.pending_uploads: Dict[str, dict] = {}       # token -> uploaded file awaiting a target chat
         self.people: Dict[int, "OrderedDict[int, str]"] = {}  # chat -> participants seen (memory)
@@ -732,6 +744,8 @@ class AssistantRuntime:
         async def search_fn(queries):
             return await self._knowledge(chat_id, topic, queries, consented, seen)
 
+        shape, shape_hint = llm_mod.pick_shape(self.rng)
+        logger.info("assistant.shape batch=%s topic=%s shape=%s", cid, topic, shape)
         typing = self._start_typing(chat_id, topic, live)
         try:
             decision, info = await llm_mod.decide(
@@ -739,7 +753,7 @@ class AssistantRuntime:
                 max_searches=self.cfg.max_search_iterations if knowledge_ok else 0,
                 search_fn=search_fn if knowledge_ok else None,
                 max_messages=self.cfg.max_messages_per_response, max_chars=self.cfg.max_message_chars,
-                cid=cid, secrets=self.cfg.secrets(),
+                cid=cid, secrets=self.cfg.secrets(), note=shape_hint,
             )
             if decision.action in ("reply", "defer_to_owner") and not batch.cancelled:
                 after = await self._recent_messages(chat_id, topic, triggers)
@@ -753,7 +767,7 @@ class AssistantRuntime:
                         max_messages=self.cfg.max_messages_per_response, max_chars=self.cfg.max_message_chars,
                         cid=cid, secrets=self.cfg.secrets(),
                         note="The conversation changed while you were answering. Re-check whether a reply is still needed; "
-                             "if the owner or someone else has already answered, use ignore.",
+                             "if the owner or someone else has already answered, use ignore.\n\n" + shape_hint,
                     )
         except llm_mod.LLMError as exc:
             self.stats["errors"] += 1
@@ -936,7 +950,7 @@ class AssistantRuntime:
             f"Режим: {'боевой' if self.is_live(conf) else 'dry-run (сообщения не отправляются)'}",
             f"Бот ассистента: @{self.assistant_username or '—'}",
             f"Модель: {self.cfg.model}",
-            f"Системный промпт: {'версия ' + prompt.version if prompt else 'НЕ НАЙДЕН'}",
+            f"Системный промпт: {prompt_label(prompt)}",
             f"Хранилище: {getattr(self.store, 'kind', '?')}; примеров стиля: {style.get('total', 0)}",
             f"Согласие: {'обязательно' if consented is not None else 'не требуется'}"
             + (f", дали согласие: {len(consented) - 1}" if consented is not None else ""),
@@ -960,7 +974,7 @@ class AssistantRuntime:
         return "\n".join([
             f"Бот ассистента: @{self.assistant_username or '—'}",
             f"Модель: {self.cfg.model}",
-            f"Системный промпт: {'версия ' + prompt.version if prompt else 'НЕ НАЙДЕН'}",
+            f"Системный промпт: {prompt_label(prompt)}",
             f"Хранилище: {getattr(self.store, 'kind', '?')}",
             f"Режим по умолчанию: {'dry-run' if self.cfg.dry_run else 'боевой'}",
             f"Чатов: {len(chats)}, включено: {len(enabled)}",
@@ -1176,8 +1190,15 @@ async def startup(application, *, config: Optional[AssistantConfig] = None, stor
             await admin_app.updater.start_polling(
                 allowed_updates=["message", "callback_query", "my_chat_member"],
             )
-        if RUNTIME.prompts.get() is None:
+        prompt = RUNTIME.prompts.get()
+        if prompt is None:
             logger.error("assistant.prompt_missing paths=%s", RUNTIME.prompts.paths)
+        elif os.path.abspath(prompt.path) == os.path.abspath(PLACEHOLDER_PROMPT):
+            logger.warning("assistant.prompt_placeholder path=%s", prompt.path)
+            await RUNTIME._notify_owner(
+                "⚠️ Системный промпт не загружен, работаю на нейтральной заглушке — ответы будут безликими. "
+                "Пришлите сюда свой assistant_system.md."
+            )
         if cfg.style_import_paths:
             RUNTIME.import_task = asyncio.ensure_future(RUNTIME.auto_import())
         logger.info(

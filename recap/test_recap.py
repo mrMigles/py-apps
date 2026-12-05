@@ -3415,3 +3415,41 @@ async def test_admin_panel_configures_keywords_and_streaks(assistant):
     assert conf["streak_messages"] == 3 and conf["streak_seconds"] == 600
     await admin_press(a, f"adm:c:{GROUP_ID}")
     assert "3 подряд, 10 мин без ответа" in a.afake.sent("editMessageText")[-1]["text"]
+
+
+def test_placeholder_prompt_is_called_out(tmp_path):
+    store = allm.PromptStore([recap_assistant.PLACEHOLDER_PROMPT])
+    assert "ЗАГЛУШКА" in recap_assistant.prompt_label(store.get())
+    own = tmp_path / "assistant_system.md"
+    own.write_text("---\nversion: 2.0.0\n---\nПиши как Серёга", encoding="utf-8")
+    label = recap_assistant.prompt_label(allm.PromptStore([str(own)]).get())
+    assert label.startswith("версия 2.0.0") and "ЗАГЛУШКА" not in label
+    assert recap_assistant.prompt_label(None) == "НЕ НАЙДЕН"
+
+
+def test_response_shape_follows_the_owner_distribution():
+    import random as _random
+    rng = _random.Random(1)
+    names = [allm.pick_shape(rng)[0] for _ in range(4000)]
+    share = {n: names.count(n) / len(names) for n in set(names)}
+    assert set(share) == {"one", "react_comment", "series"}
+    assert 0.45 < share["one"] < 0.55 and 0.3 < share["react_comment"] < 0.4 and 0.11 < share["series"] < 0.19
+    assert "Орууу" in dict((n, h) for n, _, h in allm.RESPONSE_SHAPES)["react_comment"]
+
+
+@pytest.mark.asyncio
+async def test_e2e_shape_hint_reaches_the_model_and_reaction_plus_comment_is_delivered(assistant):
+    a = assistant
+
+    class Fixed:
+        def choices(self, population, weights=None):
+            return [population[1]]  # react_comment
+    a.rt.rng = Fixed()
+    a.llm.replies = [{"action": "reply", "chains": [{"target_message_id": 1, "covered_trigger_ids": [1], "messages": [
+        {"text": "Орууу", "delivery": "reply"}, {"text": "Андрей опять со своим Саратовом", "delivery": "plain"}]}]}]
+    await deliver(a.app, _amsg(f"{MENTION} смотри мем", 1, mention=True))
+    await a.clock.advance(30)
+    assert "TWO short messages" in a.llm.prompts[0][1]
+    first, second = _sent(a.afake)
+    assert first["text"] == "Орууу" and first["reply_parameters"]["message_id"] == 1
+    assert "reply_parameters" not in second

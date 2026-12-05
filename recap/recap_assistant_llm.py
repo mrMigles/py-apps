@@ -28,6 +28,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import time
 from dataclasses import dataclass, field
@@ -139,6 +140,32 @@ Output: exactly ONE JSON object, nothing around it, no reasoning:
 - Each message is one Telegram message of plain text (no Markdown). At most {max_messages} messages in total, at most {max_chars} characters each.
 - delivery "reply" quotes the target message, "plain" is an ordinary message. Timing, typing and sending are done by the application.
 """
+
+
+# Response shapes: a model collapses "sometimes" into "always the same", so the
+# application rolls the shape of each answer by the owner's real distribution
+# (~60% one message, ~24% two, ~16% three or more) and hints it to the model.
+RESPONSE_SHAPES = [
+    ("one", 0.5,
+     "Shape for this answer (if you answer at all): ONE short message. For a joke, meme, reel or news it is "
+     "just a reaction, as a reply to that message (e.g. «орууу», «сук)))», «ееема», «бля ор», «жиза»); "
+     "for a question it is the short answer itself."),
+    ("react_comment", 0.35,
+     "Shape for this answer (if you answer at all): TWO short messages. For a joke, meme, reel or news: first "
+     "only the reaction as a reply to that message (e.g. «Орууу», «сук)))», «ееема», «бляяя»), then a separate "
+     "plain message with a short comment, opinion or friendly jab about the point. For a question: the short "
+     "answer, then a separate plain message with a caveat or your take («но это не точно», «хотя…», «а у вас?»)."),
+    ("series", 0.15,
+     "Shape for this answer (if you answer at all): a series of 3 short messages, as the owner splits a thought: "
+     "reaction or point → detail or caveat → emotion («))», «эх», «сук»). Each message is one short phrase."),
+]
+
+
+def pick_shape(rng: Optional[random.Random] = None) -> Tuple[str, str]:
+    """(shape name, hint for the model), drawn by the RESPONSE_SHAPES weights."""
+    rng = rng or random
+    name, _, hint = rng.choices(RESPONSE_SHAPES, weights=[w for _, w, _ in RESPONSE_SHAPES])[0]
+    return name, hint + " This is a soft hint: ignore/defer_to_owner and the facts rules always win."
 
 
 # ---------------------------------------------------------------------------
