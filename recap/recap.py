@@ -124,6 +124,8 @@ RECAP_MODEL = _env_str(os.getenv("RECAP_OPENAI_MODEL"), "google/gemini-2.5-flash
 RECAP_LLM_TIMEOUT = _env_float(os.getenv("RECAP_LLM_TIMEOUT_SECONDS"), 120.0)
 TRANSCRIPTION_MODEL = _env_str(os.getenv("RECAP_TRANSCRIPTION_MODEL"), "openai/whisper-large-v3")
 TRANSCRIPTION_LANGUAGE = _env_str(os.getenv("RECAP_TRANSCRIPTION_LANGUAGE"))
+TRANSCRIPTION_URL = _env_str(os.getenv("RECAP_TRANSCRIPTION_URL"))
+TRANSCRIPTION_TOKEN = _env_str(os.getenv("RECAP_TRANSCRIPTION_TOKEN"))
 IMAGE_MODEL_BIG = _env_str(os.getenv("RECAP_IMAGE_MODEL_BIG"), "google/gemini-3.1-flash-lite")  # single images
 IMAGE_MODEL_SIMPLE = _env_str(os.getenv("RECAP_IMAGE_MODEL_SIMPLE"), "google/gemini-2.5-flash-lite")  # albums
 LOG_RAW_UPDATES = _env_bool(os.getenv("RECAP_LOG_RAW_UPDATES"), False)
@@ -185,7 +187,7 @@ ASSISTANT_CONFIG = recap_assistant.AssistantConfig(
     notify_owner_on_defer=_env_bool(os.getenv("ASSISTANT_NOTIFY_OWNER_ON_DEFER"), _A.notify_owner_on_defer),
     log_content=_env_bool(os.getenv("ASSISTANT_LOG_CONTENT"), _A.log_content),
     known_bot_ids=_env_ids(os.getenv("ASSISTANT_KNOWN_BOT_IDS")),
-    extra_secrets=[s for s in (TELEGRAM_BOT_TOKEN, OPENAI_TOKEN, PG_PASSWORD) if s],
+    extra_secrets=[s for s in (TELEGRAM_BOT_TOKEN, OPENAI_TOKEN, TRANSCRIPTION_TOKEN, PG_PASSWORD) if s],
 )
 ASSISTANT_STYLE_GROUP_SECONDS = _env_float(os.getenv("ASSISTANT_STYLE_GROUP_SECONDS"), recap_assistant_style.GROUP_SECONDS)
 
@@ -228,6 +230,7 @@ IMAGE_PROMPT = (
 )
 
 client: Optional[OpenAI] = None
+transcription_client: Optional[OpenAI] = None
 
 history_lock = asyncio.Lock()
 chat_history: Dict[int, List["ChatMessage"]] = {}
@@ -320,6 +323,20 @@ def _get_openai_client() -> OpenAI:
       raise RuntimeError("OPENAI_TOKEN is not set in environment.")
     client = OpenAI(api_key=OPENAI_TOKEN, base_url=RECAP_LLM_URL)
   return client
+
+
+def _get_transcription_client() -> OpenAI:
+  """Use a dedicated ASR provider only when explicitly configured."""
+  global transcription_client
+  if not TRANSCRIPTION_URL and not TRANSCRIPTION_TOKEN:
+    return _get_openai_client()
+  if not TRANSCRIPTION_URL or not TRANSCRIPTION_TOKEN:
+    # Never forward the general LLM credential to a different endpoint.
+    raise RuntimeError("RECAP_TRANSCRIPTION_URL and RECAP_TRANSCRIPTION_TOKEN must be configured together.")
+  if transcription_client is None:
+    transcription_client = OpenAI(api_key=TRANSCRIPTION_TOKEN, base_url=TRANSCRIPTION_URL,
+                                  timeout=RECAP_LLM_TIMEOUT)
+  return transcription_client
 
 
 def _safe_trim(s: str, limit: int) -> str:
@@ -579,7 +596,7 @@ def _transcribe_audio_file(file_path: str) -> str:
     kwargs["language"] = TRANSCRIPTION_LANGUAGE
 
   with open(file_path, "rb") as audio_file:
-    resp = _get_openai_client().audio.transcriptions.create(file=audio_file, **kwargs)
+    resp = _get_transcription_client().audio.transcriptions.create(file=audio_file, **kwargs)
 
   if isinstance(resp, str):
     return resp.strip()

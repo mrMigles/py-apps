@@ -109,10 +109,25 @@ PG_PORT=5432
 | `RECAP_OPENAI_MODEL` | `google/gemini-2.5-flash-lite` | Модель для рекапа, поиска и индексации |
 | `RECAP_TRANSCRIPTION_MODEL` | `openai/whisper-large-v3` | Модель распознавания речи |
 | `RECAP_TRANSCRIPTION_LANGUAGE` | — | Язык распознавания, например `ru` |
+| `RECAP_TRANSCRIPTION_URL` | — | Отдельный OpenAI-совместимый URL только для распознавания речи |
+| `RECAP_TRANSCRIPTION_TOKEN` | — | Ключ отдельного ASR API; задаётся вместе с URL |
 | `RECAP_IMAGE_MODEL_BIG` | `google/gemini-3.1-flash-lite` | Модель для одиночных изображений |
 | `RECAP_IMAGE_MODEL_SIMPLE` | `google/gemini-2.5-flash-lite` | Модель для альбомов (2–3 фото) |
 | `RECAP_EMBEDDING_MODEL` | `openai/text-embedding-3-small` | Модель для векторных эмбеддингов |
 | `RECAP_EMBEDDING_DIM` | `1536` | Размерность эмбеддинга |
+
+### Локальное распознавание речи (опционально)
+
+По умолчанию распознавание голосовых сообщений и кружочков по-прежнему использует `RECAP_LLM_URL`, `OPENAI_TOKEN` и `RECAP_TRANSCRIPTION_MODEL`. Существующие настройки менять не нужно. Для отдельного [TinyASR API](https://github.com/mrMigles/tinyasr-api) задайте:
+
+```dotenv
+RECAP_TRANSCRIPTION_URL=https://asr.example.com/v1
+RECAP_TRANSCRIPTION_TOKEN=<ASR_API_KEY из Portainer>
+RECAP_TRANSCRIPTION_MODEL=tinyasr
+RECAP_TRANSCRIPTION_LANGUAGE=ru
+```
+
+URL и TOKEN задаются вместе. Если оба не указаны, сохраняется прежний провайдер. Если указано только одно значение, распознавание вернёт ошибку конфигурации вместо передачи общего LLM-ключа другому серверу. Остальные запросы (LLM, описания изображений и эмбеддинги) не изменяются. `RECAP_TRANSCRIPTION_MODEL` и `RECAP_TRANSCRIPTION_LANGUAGE` сохраняют прежнее поведение; язык можно не задавать для автоматического определения. Используйте HTTPS или доверенную внутреннюю сеть.
 
 ### PostgreSQL (опционально)
 
