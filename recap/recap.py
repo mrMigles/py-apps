@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Set, Tuple
 
+import httpx
 from openai import OpenAI
 from telegram import Message, Update
 from telegram.constants import ParseMode
@@ -230,7 +231,6 @@ IMAGE_PROMPT = (
 )
 
 client: Optional[OpenAI] = None
-transcription_client: Optional[OpenAI] = None
 
 history_lock = asyncio.Lock()
 chat_history: Dict[int, List["ChatMessage"]] = {}
@@ -325,18 +325,15 @@ def _get_openai_client() -> OpenAI:
   return client
 
 
-def _get_transcription_client() -> OpenAI:
-  """Use a dedicated ASR provider only when explicitly configured."""
-  global transcription_client
-  if not TRANSCRIPTION_URL and not TRANSCRIPTION_TOKEN:
-    return _get_openai_client()
+def _transcription_endpoint() -> str:
+  """Accept either an ASR base URL or its full transcription endpoint."""
   if not TRANSCRIPTION_URL or not TRANSCRIPTION_TOKEN:
     # Never forward the general LLM credential to a different endpoint.
     raise RuntimeError("RECAP_TRANSCRIPTION_URL and RECAP_TRANSCRIPTION_TOKEN must be configured together.")
-  if transcription_client is None:
-    transcription_client = OpenAI(api_key=TRANSCRIPTION_TOKEN, base_url=TRANSCRIPTION_URL,
-                                  timeout=RECAP_LLM_TIMEOUT)
-  return transcription_client
+  url = TRANSCRIPTION_URL.rstrip("/")
+  if url.endswith("/audio/transcriptions"):
+    return url
+  return url + "/audio/transcriptions"
 
 
 def _safe_trim(s: str, limit: int) -> str:
@@ -596,7 +593,29 @@ def _transcribe_audio_file(file_path: str) -> str:
     kwargs["language"] = TRANSCRIPTION_LANGUAGE
 
   with open(file_path, "rb") as audio_file:
-    resp = _get_transcription_client().audio.transcriptions.create(file=audio_file, **kwargs)
+    if TRANSCRIPTION_URL or TRANSCRIPTION_TOKEN:
+      endpoint = _transcription_endpoint()
+      logger.info(
+          "ASR HTTP POST host=%s model=%s bytes=%d",
+          httpx.URL(endpoint).host,
+          TRANSCRIPTION_MODEL,
+          os.fstat(audio_file.fileno()).st_size,
+      )
+      response = httpx.post(
+          endpoint,
+          headers={"Authorization": "Bearer " + TRANSCRIPTION_TOKEN},
+          data=kwargs,
+          files={"file": (os.path.basename(file_path), audio_file)},
+          timeout=httpx.Timeout(RECAP_LLM_TIMEOUT, connect=min(10.0, RECAP_LLM_TIMEOUT)),
+          follow_redirects=False,
+      )
+      logger.info("ASR HTTP response status=%d", response.status_code)
+      response.raise_for_status()
+      resp = response.json()
+      if not isinstance(resp, dict) or not isinstance(resp.get("text"), str):
+        raise ValueError("Invalid ASR response: expected a JSON object with a text field.")
+    else:
+      resp = _get_openai_client().audio.transcriptions.create(file=audio_file, **kwargs)
 
   if isinstance(resp, str):
     return resp.strip()
