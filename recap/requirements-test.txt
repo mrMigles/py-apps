@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=8.0
+pytest-asyncio>=0.23
+# Optional: install pgserver separately for embedded PostgreSQL E2E on a compatible platform.
