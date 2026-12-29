@@ -109,7 +109,7 @@ PG_PORT=5432
 | `RECAP_OPENAI_MODEL` | `google/gemini-2.5-flash-lite` | Модель для рекапа, поиска и индексации |
 | `RECAP_TRANSCRIPTION_MODEL` | `openai/whisper-large-v3` | Модель распознавания речи |
 | `RECAP_TRANSCRIPTION_LANGUAGE` | — | Язык распознавания, например `ru` |
-| `RECAP_TRANSCRIPTION_URL` | — | Отдельный OpenAI-совместимый URL только для распознавания речи |
+| `RECAP_TRANSCRIPTION_URL` | — | Отдельный OpenAI-совместимый URL для распознавания: базовый URL с /v1 или полный /v1/audio/transcriptions |
 | `RECAP_TRANSCRIPTION_TOKEN` | — | Ключ отдельного ASR API; задаётся вместе с URL |
 | `RECAP_IMAGE_MODEL_BIG` | `google/gemini-3.1-flash-lite` | Модель для одиночных изображений |
 | `RECAP_IMAGE_MODEL_SIMPLE` | `google/gemini-2.5-flash-lite` | Модель для альбомов (2–3 фото) |
@@ -127,7 +127,7 @@ RECAP_TRANSCRIPTION_MODEL=tinyasr
 RECAP_TRANSCRIPTION_LANGUAGE=ru
 ```
 
-URL и TOKEN задаются вместе. Если оба не указаны, сохраняется прежний провайдер. Если указано только одно значение, распознавание вернёт ошибку конфигурации вместо передачи общего LLM-ключа другому серверу. Остальные запросы (LLM, описания изображений и эмбеддинги) не изменяются. `RECAP_TRANSCRIPTION_MODEL` и `RECAP_TRANSCRIPTION_LANGUAGE` сохраняют прежнее поведение; язык можно не задавать для автоматического определения. Используйте HTTPS или доверенную внутреннюю сеть.
+URL и TOKEN задаются вместе. Если оба не указаны, сохраняется прежний провайдер. Если указано только одно значение, распознавание вернёт ошибку конфигурации вместо передачи общего LLM-ключа другому серверу. Остальные запросы (LLM, описания изображений и эмбеддинги) не изменяются. `RECAP_TRANSCRIPTION_MODEL` и `RECAP_TRANSCRIPTION_LANGUAGE` сохраняют прежнее поведение; язык можно не задавать для автоматического определения. При заданном URL файл отправляется напрямую через multipart HTTP POST (Bearer TOKEN, поля file, model и опционально language), без автоматических повторов. Таймаут запроса задаётся существующей переменной `RECAP_LLM_TIMEOUT_SECONDS` (по умолчанию 120 секунд). В логах отображается HTTP-статус ответа. Используйте HTTPS или доверенную внутреннюю сеть.
 
 ### PostgreSQL (опционально)
 
