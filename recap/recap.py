@@ -21,11 +21,14 @@ import asyncio
 import base64
 import html
 import logging
+import math
 import os
 import re
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Dict, List, Optional, Set, Tuple
 
 import httpx
@@ -127,6 +130,11 @@ TRANSCRIPTION_MODEL = _env_str(os.getenv("RECAP_TRANSCRIPTION_MODEL"), "openai/w
 TRANSCRIPTION_LANGUAGE = _env_str(os.getenv("RECAP_TRANSCRIPTION_LANGUAGE"))
 TRANSCRIPTION_URL = _env_str(os.getenv("RECAP_TRANSCRIPTION_URL"))
 TRANSCRIPTION_TOKEN = _env_str(os.getenv("RECAP_TRANSCRIPTION_TOKEN"))
+TRANSCRIPTION_TIMEOUT = _env_float(os.getenv("RECAP_TRANSCRIPTION_TIMEOUT_SECONDS"), 240.0)
+if not math.isfinite(TRANSCRIPTION_TIMEOUT) or TRANSCRIPTION_TIMEOUT <= 0:
+  logger.warning("Invalid transcription timeout, using 240 seconds")
+  TRANSCRIPTION_TIMEOUT = 240.0
+TRANSCRIPTION_MAX_ATTEMPTS = max(1, min(5, _env_int(os.getenv("RECAP_TRANSCRIPTION_MAX_ATTEMPTS"), 3)))
 IMAGE_MODEL_BIG = _env_str(os.getenv("RECAP_IMAGE_MODEL_BIG"), "google/gemini-3.1-flash-lite")  # single images
 IMAGE_MODEL_SIMPLE = _env_str(os.getenv("RECAP_IMAGE_MODEL_SIMPLE"), "google/gemini-2.5-flash-lite")  # albums
 LOG_RAW_UPDATES = _env_bool(os.getenv("RECAP_LOG_RAW_UPDATES"), False)
@@ -587,34 +595,85 @@ async def _download_telegram_media_to_temp(msg: Message) -> str:
     raise
 
 
+def _asr_retry_after(response: httpx.Response) -> float:
+  """Parse Retry-After seconds or an HTTP date without waiting indefinitely."""
+  value = response.headers.get("Retry-After")
+  if not value:
+    return 0.0
+  try:
+    delay = float(value)
+  except ValueError:
+    try:
+      delay = (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()
+    except (TypeError, ValueError, OverflowError):
+      return 0.0
+  return max(0.0, delay) if math.isfinite(delay) else 0.0
+
+
+def _post_dedicated_transcription(file_path: str, fields: dict) -> dict:
+  """Retry only transient failures, with a fresh multipart file on each attempt."""
+  endpoint = _transcription_endpoint()
+  deadline = time.monotonic() + TRANSCRIPTION_TIMEOUT
+  retryable_status = {408, 429, 500, 502, 503, 504}
+  for attempt in range(1, TRANSCRIPTION_MAX_ATTEMPTS + 1):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+      raise TimeoutError("ASR retry deadline exceeded")
+    # Leave some of the overall retry window available after a slow first attempt.
+    timeout = min(remaining, TRANSCRIPTION_TIMEOUT * 0.75) if attempt < TRANSCRIPTION_MAX_ATTEMPTS else remaining
+    started = time.monotonic()
+    try:
+      with open(file_path, "rb") as audio_file:
+        logger.info(
+            "ASR HTTP POST host=%s model=%s bytes=%d attempt=%d/%d timeout=%.1fs",
+            httpx.URL(endpoint).host, TRANSCRIPTION_MODEL,
+            os.fstat(audio_file.fileno()).st_size, attempt, TRANSCRIPTION_MAX_ATTEMPTS, timeout,
+        )
+        response = httpx.post(
+            endpoint,
+            headers={"Authorization": "Bearer " + TRANSCRIPTION_TOKEN},
+            data=fields,
+            files={"file": (os.path.basename(file_path), audio_file)},
+            timeout=httpx.Timeout(timeout, connect=min(15.0, timeout)),
+            follow_redirects=False,
+        )
+      logger.info("ASR HTTP response status=%d attempt=%d elapsed=%.2fs",
+                  response.status_code, attempt, time.monotonic() - started)
+      response.raise_for_status()
+      resp = response.json()
+      if not isinstance(resp, dict) or not isinstance(resp.get("text"), str):
+        raise ValueError("Invalid ASR response: expected a JSON object with a text field.")
+      return resp
+    except (httpx.HTTPStatusError, httpx.TimeoutException, httpx.NetworkError,
+            httpx.RemoteProtocolError, httpx.ProxyError) as exc:
+      if isinstance(exc, httpx.HTTPStatusError):
+        if exc.response.status_code not in retryable_status:
+          raise
+        retry_after = _asr_retry_after(exc.response)
+        reason = str(exc.response.status_code)
+      else:
+        retry_after = 0.0
+        reason = type(exc).__name__
+      backoff = (2.0 if reason == "429" else 5.0) * 2.0 ** (attempt - 1)
+      delay = max(backoff, retry_after)
+      if attempt >= TRANSCRIPTION_MAX_ATTEMPTS or delay >= deadline - time.monotonic():
+        logger.warning("ASR HTTP exhausted retries attempt=%d reason=%s", attempt, reason)
+        raise
+      logger.warning("ASR HTTP retry attempt=%d reason=%s delay=%.1fs", attempt, reason, delay)
+      # This function is run via asyncio.to_thread; do not change Telegram handler ordering.
+      time.sleep(delay)
+  raise RuntimeError("ASR retry attempts exhausted")
+
+
 def _transcribe_audio_file(file_path: str) -> str:
   kwargs = {"model": TRANSCRIPTION_MODEL}
   if TRANSCRIPTION_LANGUAGE:
     kwargs["language"] = TRANSCRIPTION_LANGUAGE
 
-  with open(file_path, "rb") as audio_file:
-    if TRANSCRIPTION_URL or TRANSCRIPTION_TOKEN:
-      endpoint = _transcription_endpoint()
-      logger.info(
-          "ASR HTTP POST host=%s model=%s bytes=%d",
-          httpx.URL(endpoint).host,
-          TRANSCRIPTION_MODEL,
-          os.fstat(audio_file.fileno()).st_size,
-      )
-      response = httpx.post(
-          endpoint,
-          headers={"Authorization": "Bearer " + TRANSCRIPTION_TOKEN},
-          data=kwargs,
-          files={"file": (os.path.basename(file_path), audio_file)},
-          timeout=httpx.Timeout(RECAP_LLM_TIMEOUT, connect=min(10.0, RECAP_LLM_TIMEOUT)),
-          follow_redirects=False,
-      )
-      logger.info("ASR HTTP response status=%d", response.status_code)
-      response.raise_for_status()
-      resp = response.json()
-      if not isinstance(resp, dict) or not isinstance(resp.get("text"), str):
-        raise ValueError("Invalid ASR response: expected a JSON object with a text field.")
-    else:
+  if TRANSCRIPTION_URL or TRANSCRIPTION_TOKEN:
+    resp = _post_dedicated_transcription(file_path, kwargs)
+  else:
+    with open(file_path, "rb") as audio_file:
       resp = _get_openai_client().audio.transcriptions.create(file=audio_file, **kwargs)
 
   if isinstance(resp, str):
